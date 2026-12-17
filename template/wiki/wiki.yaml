@@ -1,0 +1,26 @@
+# Konfigurácia projektu pre nástroj `wiki`.
+project: {{PROJECT_YAML}}
+kit: {{KIT_YAML}}                 # odkiaľ `wiki upgrade` berie novú verziu
+kit_version: {{KIT_VERSION_YAML}}
+repo: {{REPO_YAML}}            # priečinok s repozitárom tímu, alebo null
+commit_email: {{EMAIL_YAML}}      # autor commitov; prázdne = nekontroluje sa
+skills: true                   # skilly z kitu v .claude/skills/; false = upgrade ich neprenesie, check nehlási
+org: null                      # org vrstva (ľudia a systémy spoločné pre projekty): cesta, alebo null
+
+# Mapa brán (míľnikov). Úlohy sa k bráne viažu poľom `gate`, otázky poľom `blocks`.
+# Príklad: - {id: brana-a, title: "Prvé nasadenie", status: open, criteria: "čo musí platiť"}
+gates: []
+
+# `wiki check` hlási e-mail mimo týchto domén a telefónne čísla ako chybu.
+allowed_email_domains: {{DOMAINS_YAML}}
+allow_sensitive: []            # doslovné hodnoty, ktoré vo wiki byť smú
+scan_raw: true                 # kontrolovať e-maily a telefóny aj v snímkach v raw/
+
+# Hranice, ktoré sa dajú prepísať: brief_words, l0_words, page_words,
+# shape_min_words, work_stale_days, max_files_per_commit.
+limits: {}
+
+# Stráž vnoreného repa (`wiki guard-repo`). Prázdne = predvolené vzory.
+# Kľúče: email, block (zoznam regexov, blokujú), warn (len upozornia), trailers.
+# `trailers: []` vypne predvolené vzory AI atribúcie (Co-Authored-By a pod.); bez kľúča platia.
+guard: {}

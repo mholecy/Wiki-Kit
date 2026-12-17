@@ -1,0 +1,13 @@
+# Invarianty: 8 až 10 dlhodobých otázok, na ktoré musí wiki odpovedať stále rovnako.
+# Čistý agent odpovie stručne a len aktuálnym stavom; odpoveď sa hodnotí podľa kmeňov slov
+# (kmeň sa hľadá od začiatku slova, bez ohľadu na veľkosť písmen a diakritiku).
+# Polia: id, question, must_contain (aspoň jeden), must_not_contain (len jednoznačné staré
+# hodnoty), depends (rozhodnutia, od ktorých odpoveď závisí), reviewed (kedy overené).
+# Príklad:
+#   - id: I-01
+#     question: Kto schvaľuje zmeny pred zlúčením?
+#     must_contain: [vedúc]
+#     must_not_contain: [každý člen]
+#     depends: [D-001]
+#     reviewed: 2026-01-15
+[]

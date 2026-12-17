@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.12"]
+        exclude:
+          # setup-python nemá Python 3.9 pre macOS arm64 (macos-latest)
+          - os: macos-latest
+            python: "3.9"
+        include:
+          - os: macos-15-intel
+            python: "3.9"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Testy
+        run: python3 -m unittest discover -s tool/tests -v

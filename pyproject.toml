@@ -1,0 +1,10 @@
+# Len nastavenie nástrojov; kit sa neinštaluje ako balík (spúšťa sa ako tool/wiki).
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+extend-exclude = ["tool/vendor"]
+
+[tool.ruff.lint]
+# Pravidlá vybrané výslovne, aby nová verzia ruffu nezmenila výsledok. Formátovanie cez `%` je
+# v kóde zámerné (hlášky po slovensky), preto bez pyupgrade (UP031).
+select = ["E4", "E7", "E9", "F"]

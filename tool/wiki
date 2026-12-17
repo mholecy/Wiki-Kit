@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Nástroj `wiki`: jeden vstupný bod, bez inštalácie (Python 3.9+, PyYAML pribalený)."""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "vendor"))
+sys.path.insert(0, HERE)
+
+from wikitool.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())
