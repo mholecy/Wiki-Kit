@@ -273,7 +273,7 @@ class Page(object):
                 at = line.find("<!--", at + 1)
                 continue
             close = self._next("-->", start + at + 4)
-            block = not line[:at].strip() and at <= 3         # na začiatku riadku siaha aj cez prázdne riadky
+            block = at <= 3 and not line[:at].strip()         # na začiatku riadku siaha aj cez prázdne riadky
             if not block and (close == len(self.text) or self._next("\n\n", start + at) < close):
                 at = line.find("<!--", at + 1)
                 continue

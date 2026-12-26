@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -23,6 +24,9 @@ sys.dont_write_bytecode = True
 # a `git init` na nej padne skôr, než sa test začne. Kto ju potrebuje rozbitú, nastaví si ju sám.
 os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
 os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+# Meno autora git inak berie z účtu na stroji; na CI (Linux) je prázdne a commit by zlyhal.
+os.environ.setdefault("GIT_AUTHOR_NAME", "Tester")
+os.environ.setdefault("GIT_COMMITTER_NAME", "Tester")
 HERE = os.path.dirname(os.path.realpath(__file__))
 TOOL = os.path.dirname(HERE)
 KIT = os.path.dirname(TOOL)
@@ -114,6 +118,21 @@ def lock(test, folder):
         test.skipTest("root zapisuje aj do priečinka bez práva zápisu")
     os.chmod(folder, 0o555)
     test.addCleanup(os.chmod, folder, 0o755)
+
+
+def assert_linear(test, run, small, large, note):
+    """`run(large)`, kde je vstup 8× dlhší než v `run(small)`, smie trvať najviac 16× dlhšie (kvadraticky by to
+    bolo 64×). Pomer nezávisí od rýchlosti stroja, pevný limit v sekundách na pomalom CI padal."""
+    def best(value):
+        times = []
+        for _ in range(3):
+            start = time.process_time()
+            run(value)
+            times.append(time.process_time() - start)
+        return min(times)
+
+    base, full = max(best(small), 0.002), best(large)
+    test.assertLess(full, 16 * base, "%r: %.3f s, osemina vstupu %.3f s" % (note, full, base))
 
 
 def printed_command(test, out, needle):

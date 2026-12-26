@@ -9,11 +9,10 @@ import itertools
 import os
 import re
 import sys
-import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import TODAY, TOPIC_HEAD, Base, sh, snapshot  # noqa: E402
+from support import TODAY, TOPIC_HEAD, Base, assert_linear, sh, snapshot  # noqa: E402
 
 from wikitool import check, config, sensitive  # noqa: E402
 from wikitool.pages import Page  # noqa: E402
@@ -111,10 +110,8 @@ class NumbersTest(unittest.TestCase):
     def test_speed(self):
         for unit in ("Tel: 905 123 456 / ", "/ 1", " (1", "  1", "1 ", "905 123 456, ", "905 123 456 ", "&nbsp;", "1/",
                      "905 123 456 24h ", "[vynechané];", ";911222333", ", (Jana) 911 222 333", " (a", "1 1h"):
-            text = "Tel: 1" + (unit * 100000)[:100000]
-            start = time.process_time()
-            numbers(text)
-            self.assertLess(time.process_time() - start, 0.5, unit)
+            small, large = ("Tel: 1" + (unit * size)[:size] for size in (12500, 100000))
+            assert_linear(self, numbers, small, large, unit)
 
 
 def b64(data):
@@ -193,10 +190,8 @@ class PagesRoundTest(Base):
         for unit, tail in (("a <!-- ", "\n\n--> x"), ("a <!-- ", ""), ("`<!--` ", "\n\n-->"),
                            ("a <!-- b --> ", "\n\n-->"),
                            ("a <!--\n", "\n\n-->"), ("a <!--\n\n", "-->")):
-            text = (unit * 400000)[:400000] + tail
-            start = time.process_time()
-            self.page(text).links()
-            self.assertLess(time.process_time() - start, 1.5, (unit, tail))
+            small, large = ((unit * size)[:size] + tail for size in (50000, 400000))
+            assert_linear(self, lambda text: self.page(text).links(), small, large, (unit, tail))
 
     def test_fence_on_a_list_line(self):
         for body in ("- ```sh\n  [x](nie.md)\n  ```\n[y](ano.md)\n", "1. ~~~\n   [x](nie.md)\n   ~~~\n[y](ano.md)\n",
