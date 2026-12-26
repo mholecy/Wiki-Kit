@@ -7,12 +7,11 @@ Spustenie: cd tool/tests && python3 -m unittest test_check_pages -v
 import os
 import shutil
 import sys
-import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import TODAY, TOPIC_HEAD, Base, put_bytes, set_yaml, sh  # noqa: E402
+from support import TODAY, TOPIC_HEAD, Base, assert_linear, put_bytes, set_yaml, sh  # noqa: E402
 
 from wikitool import check, config  # noqa: E402
 from wikitool.pages import Page  # noqa: E402
@@ -25,11 +24,10 @@ LEAK = "Zápis\nkontakt: klient@banka.sk\n"
 # -- S1: telefón s popisom bez kubického spätného hľadania ---------------------------
 class PhoneLabelTest(unittest.TestCase):
     def test_label_followed_by_many_spaces_is_fast(self):
-        for text in ("phone" + " " * 20000 + "x", "tel." + " " * 20000 + "č." + " " * 20000 + "x",
-                     "mobil" + "\t" * 20000 + ":" + " " * 20000 + "x"):
-            start = time.time()
-            self.assertIsNone(check._PHONE_LABEL.search(text))
-            self.assertLess(time.time() - start, 0.1, repr(text[:12]))
+        for text in ("phone    x", "tel.    č.    x", "mobil\t\t\t\t:    x"):
+            small, large = (text.replace("    ", " " * size).replace("\t\t\t\t", "\t" * size) for size in (2500, 20000))
+            self.assertIsNone(check._PHONE_LABEL.search(large))
+            assert_linear(self, check._PHONE_LABEL.search, small, large, text)
 
     def test_existing_forms_still_match(self):
         cases = {

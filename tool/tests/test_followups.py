@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import EMAIL, KIT, TOPIC_HEAD, Base, OrgBase, put_bytes, sh  # noqa: E402
+from support import EMAIL, KIT, TOPIC_HEAD, Base, OrgBase, assert_linear, put_bytes, sh  # noqa: E402
 
 from wikitool import check, cli, config, invariants, org, query  # noqa: E402
 from wikitool.pages import Page  # noqa: E402
@@ -435,14 +435,10 @@ class LinkTargetR2Test(Base):
                          ["x.md", "y.md", "z.md", "f_((1)).md"])
 
     def test_pathological_lines_stay_linear(self):
-        import time
-        bodies = ["[" * 20000, "[a](" + "x" * 20000, "[a](x" * 5000, "[a](<" * 5000, "[a](" + "(" * 10000,
-                  "[a](x \"" * 5000, "![a](x" * 5000, "[a](<" + "\\>" * 10000, "[a](x \"" + "\\\"" * 10000,
-                  "[a](" + "((x)" * 5000]
-        start = time.perf_counter()
-        for body in bodies:
-            self.links_of(body + "\n")
-        self.assertLess(time.perf_counter() - start, 1.0)
+        for head, unit in (("", "["), ("[a](", "x"), ("", "[a](x"), ("", "[a](<"), ("[a](", "("), ("", "[a](x \""),
+                           ("", "![a](x"), ("[a](<", "\\>"), ("[a](x \"", "\\\""), ("[a](", "((x)")):
+            small, large = (head + unit * count + "\n" for count in (2500, 20000))
+            assert_linear(self, self.links_of, small, large, (head, unit))
 
 
 class OpenDecisionsLoadTest(Base):

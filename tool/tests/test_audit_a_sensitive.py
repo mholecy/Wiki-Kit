@@ -5,11 +5,10 @@ Spustenie: cd tool/tests && python3 -m unittest test_audit_a_sensitive -v
 """
 import os
 import sys
-import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import Base  # noqa: E402
+from support import Base, assert_linear  # noqa: E402
 
 from wikitool import check, config  # noqa: E402
 from wikitool.util import read  # noqa: E402
@@ -160,17 +159,14 @@ class EmailTableTest(PatternBase):
 
 class SensitiveSpeedTest(PatternBase):
     def test_pathological_lines_are_fast(self):
-        size = 100000
         for unit in ("a", "a.", "@", "a@", "a@b", "a@b.", "git@h.sk:", "+", "+1", "+1 ", "0", "09", "0905 ",
                      "0905 123 45 ",
                      "00", "00421 ", "1 ", " ", "tel", "tel ", "tel:", "telefon_", "tel::::::::::", "phone number ",
                      "TEL;",
                      "<td>", "tel<b>", "mobil|", "2026-12-1", "1.1.", "(", "-", "/09", "tel (", "tel 1"):
-            text = (unit * size)[:size]
-            for sample in (text, "tel " + text, "a@" + text, "+" + text):
-                start = time.process_time()
-                self.scan(sample)
-                self.assertLess(time.process_time() - start, 0.5, (unit, sample[:12]))
+            small, large = ((unit * size)[:size] for size in (12500, 100000))
+            for prefix in ("", "tel ", "a@", "+"):
+                assert_linear(self, self.scan, prefix + small, prefix + large, (unit, prefix))
 
 
 if __name__ == "__main__":

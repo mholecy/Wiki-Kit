@@ -121,7 +121,7 @@ Audit pred zverejnením kitu (testy, koncept, chyby a výkon, pripravenosť repa
 ## Verzia 0.1.11
 Opravy z prvého behu CI a z prvého upgradu projektov na 0.1.10. Rozhodnutia:
 - **V kóde sa zátvorky neoznačujú.** Lomka pred `[` má zabrániť odkazu z textu otázky či nadpisu; v kóde (`` `errors[].input` ``) odkaz nevznikne a lomka by sa zobrazila. Čo je kód, určuje tá istá funkcia ako pri kontrole odkazov.
-- **Testy lineárneho času merajú pomer, nie sekundy.** Pevný limit na pomalom CI padal a na rýchlom stroji schoval kvadratické čítanie riadku s množstvom `<!--`. Test porovná čas pre vstup a jeho osminu. Takto merajú testy, ktoré na CI padli; ostatné majú limit s veľkou rezervou.
+- **Testy lineárneho času merajú pomer, nie sekundy.** Pevný limit na pomalom CI padal a na rýchlom stroji schoval kvadratické čítanie riadku s množstvom `<!--`. Test porovná čas pre vstup a jeho osminu.
 - **Testy si meno autora commitu nastavujú samy**, lebo na čistom Linuxe žiadne nie je. Python 3.9 v CI beží na `ubuntu-24.04`, novšie Ubuntu ho v `setup-python` nemá.
 
 ## Verzia 0.1.10

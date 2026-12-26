@@ -5,12 +5,11 @@ Spustenie: cd tool/tests && python3 -m unittest test_audit_a_pages -v
 """
 import os
 import sys
-import time
 import unicodedata
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import TODAY, TOPIC_HEAD, Base  # noqa: E402
+from support import TODAY, TOPIC_HEAD, Base, assert_linear  # noqa: E402
 
 from wikitool import check, config  # noqa: E402
 from wikitool.pages import Page, anchor_of  # noqa: E402
@@ -139,32 +138,37 @@ class LinkTest(PagesBase):
 
 class PagesSpeedTest(PagesBase):
     def test_pathological_lines_are_fast(self):
-        size = 100000
+        def parse(body):
+            self.put("wiki/topics/a.md", TOPIC_HEAD + body + "\n")
+            page = Page(self.root, "wiki/topics/a.md")
+            page.links()
+            page.wikilinks()
+            self.assertTrue(page.anchors is not None)
+            return page
+
+        def shape(page):
+            checker = check.Checker.__new__(check.Checker)
+            checker.cfg, checker.out, checker._local = cfg, [], False
+            checker.shape(page)
+
+        cfg = config.load(self.root)
+        wraps = ("# %s", "# x%sx", "%s\n===", "## V skratke\n- %s", "a\n%s")
         units = ("# ", "#", " ", "# #", "\t#", "[", "[[", "[[a", "]", "](", "[a](", "[a](<", "`", "` ", "`` ` ", "<!--",
                  "<!-- -->", "<a ", "<a id", "<a id=", "_", "_a ", " _", "*", "> ", ">", "\\", "\\[", "](#a", "!", "- ",
                  "a@", "`a`→", "(", "[a](x\"")
         for unit in units:
-            line = (unit * size)[:size]
-            for body in ("# " + line, "# x" + line + "x", line + "\n===", "## V skratke\n- " + line, "a\n" + line):
-                self.put("wiki/topics/a.md", TOPIC_HEAD + body + "\n")
-                start = time.process_time()
-                page = Page(self.root, "wiki/topics/a.md")
-                page.links()
-                page.wikilinks()
-                self.assertTrue(page.anchors is not None)
-                checker = check.Checker.__new__(check.Checker)
-                self.assertLess(time.process_time() - start, 0.5, (unit, body[:20]))
-                checker.cfg, checker.out, checker._local = config.load(self.root), [], False
-                start = time.process_time()
-                checker.shape(page)
-                self.assertLess(time.process_time() - start, 0.5, (unit, body[:20]))
+            for wrap in wraps:
+                small, large = (wrap % (unit * size)[:size] for size in (12500, 100000))
+                assert_linear(self, parse, small, large, (unit, wrap))
+                assert_linear(self, shape, parse(small), parse(large), (unit, wrap, "shape"))
 
     def test_many_lines_are_fast(self):
-        for unit in ("`a\n", "``\n", "> `\n", "<!--\n", "<a id=x>\n", "a\n---\n", "- `\n", "[x](#nie)\n"):
-            self.put("wiki/topics/a.md", TOPIC_HEAD + unit * 20000)
-            start = time.process_time()
+        def links(body):
+            self.put("wiki/topics/a.md", TOPIC_HEAD + body)
             Page(self.root, "wiki/topics/a.md").links()
-            self.assertLess(time.process_time() - start, 1.0, unit)
+
+        for unit in ("`a\n", "``\n", "> `\n", "<!--\n", "<a id=x>\n", "a\n---\n", "- `\n", "[x](#nie)\n"):
+            assert_linear(self, links, unit * 2500, unit * 20000, unit)
 
 
 if __name__ == "__main__":

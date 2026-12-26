@@ -122,16 +122,20 @@ def lock(test, folder):
 
 def assert_linear(test, run, small, large, note):
     """`run(large)`, kde je vstup 8× dlhší než v `run(small)`, smie trvať najviac 16× dlhšie (kvadraticky by to
-    bolo 64×). Pomer nezávisí od rýchlosti stroja, pevný limit v sekundách na pomalom CI padal."""
-    def best(value):
+    bolo 64×). Pomer nezávisí od rýchlosti stroja, pevný limit v sekundách na pomalom CI padal. Meria sa raz;
+    keď pomer nevyjde, rozhodne najlepší z piatich pokusov (stroj mohol práve robiť niečo iné)."""
+    def best(value, count):
         times = []
-        for _ in range(3):
+        for _ in range(count):
             start = time.process_time()
             run(value)
             times.append(time.process_time() - start)
         return min(times)
 
-    base, full = max(best(small), 0.002), best(large)
+    for count in (1, 5):
+        base, full = max(best(small, count), 0.002), best(large, count)
+        if full < 16 * base:
+            return
     test.assertLess(full, 16 * base, "%r: %.3f s, osemina vstupu %.3f s" % (note, full, base))
 
 
