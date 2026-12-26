@@ -364,7 +364,7 @@ class Docs018Test(unittest.TestCase):
 
 
 class Docs0110Test(unittest.TestCase):
-    """0.1.10: verzia a sekcie po audite; sekcie 0.1.9 ostávajú ako história."""
+    """0.1.10: sekcie po audite; sekcie 0.1.9 ostávajú ako história."""
     DOCS = ("README.md", os.path.join("decisions", "K-001-wiki-v2.md"))
 
     def section(self, rel, version):
@@ -373,8 +373,12 @@ class Docs0110Test(unittest.TestCase):
         return text.split("## Verzia %s\n" % version)[1].split("\n## ")[0]
 
     def test_version_and_sections(self):
-        self.assertEqual(read(os.path.join(TOOL, "VERSION")).strip(), "0.1.10")
-        self.assertIn("(kit 0.1.10)", read(os.path.join(KIT, "SCHEMA.md")).split("\n")[0])
+        self.assertEqual(read(os.path.join(TOOL, "VERSION")).strip(), "0.1.11")
+        self.assertIn("(kit 0.1.11)", read(os.path.join(KIT, "SCHEMA.md")).split("\n")[0])
+        for rel in self.DOCS:
+            section = self.section(rel, "0.1.11")
+            for needle in ("errors[].input", "<!--", "ubuntu-24.04"):
+                self.assertIn(needle, section, (rel, needle))
         for rel in self.DOCS:
             section = self.section(rel, "0.1.10")
             for needle in ("guard-repo <klon> --install", "pre-push", "unscanned", "unknown-dir", "immutable",

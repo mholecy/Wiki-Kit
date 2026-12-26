@@ -7,7 +7,7 @@ archív, ktorý je v ňom a na disku chýba, build zastaví.
 import os
 
 from . import schema
-from .pages import decision_id, list_pages, load_pages
+from .pages import _code_spans, decision_id, list_pages, load_pages
 from .records import Records
 from .util import WikiError, git, natural_key, plural, unreadable_reason, write, words
 
@@ -26,8 +26,13 @@ def _label(value):
 
 
 def _text(value):
-    """Nadpis či otázka v zozname: jeden riadok, hranaté zátvorky nevytvoria odkaz."""
-    return " ".join(str(value).split()).replace("[", "\\[").replace("]", "\\]")
+    """Nadpis či otázka v zozname: jeden riadok, hranaté zátvorky nevytvoria odkaz. V kóde (`` `a[]` ``) ostanú, ako sú:
+    odkaz v ňom nevznikne a lomka by sa zobrazila."""
+    text, out, pos = " ".join(str(value).split()), [], 0
+    for start, end in _code_spans(text) + [(len(text), len(text))]:
+        out.extend([text[pos:start].replace("[", "\\[").replace("]", "\\]"), text[start:end]])
+        pos = end
+    return "".join(out)
 
 
 def _href(relpath):

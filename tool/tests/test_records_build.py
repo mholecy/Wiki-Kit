@@ -317,6 +317,16 @@ class ViewEscapingTest(Base):
         self.assertIn("- `Q-001` → jana-novakova: Kto \\[podpíše\\]? (drží brana-a)", brief)
         self.assertIn("- `Q-001` Kto \\[podpíše\\]? (", read(self.path("wiki/views/open-questions.md")))
 
+    def test_brackets_in_code_stay_as_written(self):
+        # V kóde je `\\` obyčajný znak a zobrazil by sa; odkaz z neho nevznikne.
+        self.put("wiki/records/questions.yaml",
+                 "- {id: Q-001, ask: [jana-novakova], question: 'Čo s `errors[].input` a [x](y)? ``a`[b]`` \\`[c]\\`"
+                 " a `[d]', blocks: [brana-a], status: open, raised: 2026-01-03}\n")
+        self.build()
+        shown = "Čo s `errors[].input` a \\[x\\](y)? ``a`[b]`` \\`\\[c\\]\\` a `\\[d\\]"
+        self.assertIn(shown, read(self.path("wiki/brief.md")))
+        self.assertIn(shown, read(self.path("wiki/views/open-questions.md")))
+
 
 # ---------------------------------------------------------------------------------------------- B14a
 

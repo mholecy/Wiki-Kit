@@ -112,6 +112,12 @@ Upgrade z 0.1.6 na 0.1.7 prenesie aj nové skilly `wiki-agenda` a `wiki-init` a 
 
 `wiki check` upozorní (`skills`, nie chyba), keď skill z kitu v `.claude/skills/` chýba alebo sa od kitu líši. Kto skilly v projekte nechce, nastaví vo `wiki/wiki.yaml` `skills: false`; `upgrade` ich potom neprenesie a `check` mlčí.
 
+## Verzia 0.1.11
+Malá oprava po zverejnení 0.1.10. Po upgrade spusti `build`; stráž v klonoch sa nemení, `guard-repo --install` netreba.
+- **Hranaté zátvorky v kóde.** Otázka či nadpis s kódom ako `` `errors[].input` `` sa v `brief.md`, `catalog.md` a `views/` zobrazí bez lomiek. Mimo kódu sa zátvorky označia ďalej, aby z nich nevznikol odkaz. Registre sa nemenia.
+- **Dlhý riadok s množstvom `<!--`** sa číta lineárne (800 000 znakov: 1,6 s → 0,07 s). Kto si vzal 0.1.10 hneď po vydaní, túto opravu ešte nemá.
+- **Testy a CI** nezávisia od mena v gite ani od rýchlosti stroja; Python 3.9 na Linuxe beží na `ubuntu-24.04`.
+
 ## Verzia 0.1.10
 Opravy z druhého auditu.
 

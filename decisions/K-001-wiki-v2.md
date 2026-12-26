@@ -118,6 +118,12 @@ Audit pred zverejnením kitu (testy, koncept, chyby a výkon, pripravenosť repa
 - **Bez nových závislostí.** PyYAML ostáva pribalený (`tool/vendor`), Python 3.9 ostáva minimum; CI beží na Linuxe a macOS s 3.9 a 3.12.
 - **Testy** sú rozdelené podľa oblastí so spoločným `support.py`; staršie kity (0.1.5–0.1.7) sú fixtures namiesto `git archive`, takže testy nezávisia od histórie repa. Kontraktové testy overujú, že dokumentované príkazy, prepínače a kódy nálezov existujú.
 
+## Verzia 0.1.11
+Opravy z prvého behu CI a z prvého upgradu projektov na 0.1.10. Rozhodnutia:
+- **V kóde sa zátvorky neoznačujú.** Lomka pred `[` má zabrániť odkazu z textu otázky či nadpisu; v kóde (`` `errors[].input` ``) odkaz nevznikne a lomka by sa zobrazila. Čo je kód, určuje tá istá funkcia ako pri kontrole odkazov.
+- **Testy lineárneho času merajú pomer, nie sekundy.** Pevný limit na pomalom CI padal a na rýchlom stroji schoval kvadratické čítanie riadku s množstvom `<!--`. Test porovná čas pre vstup a jeho osminu. Takto merajú testy, ktoré na CI padli; ostatné majú limit s veľkou rezervou.
+- **Testy si meno autora commitu nastavujú samy**, lebo na čistom Linuxe žiadne nie je. Python 3.9 v CI beží na `ubuntu-24.04`, novšie Ubuntu ho v `setup-python` nemá.
+
 ## Verzia 0.1.10
 Druhý audit: kde kontrola mlčala, hoci niečo neoverila, a kde pokazila cudziu prácu. Rozhodnutia:
 - **Stráž kontroluje obsah aj pri pushi.** `pre-push` doteraz videl len autora a správy, takže commit z klonu bez hooku či po `rebase` obsah nikto neoveril. Verzia 4 číta pridané riadky, názvy súborov a značky odchádzajúcich commitov. Commity, ktoré na tom istom vzdialenom repozitári už sú, neráta: kolegu za cudzí obsah zastaviť nemá. Pri neúplnom výstupe gitu push zastaví, lebo „bez nálezu“ smie povedať len po prečítaní všetkého. `upgrade` hooky v klonoch ani teraz nemení (o klonoch nevie); nasadí ich `guard-repo <klon> --install`.
