@@ -5,32 +5,29 @@ import os
 import re
 import shlex
 import subprocess
+from urllib.parse import unquote
 
 from . import build, invariants, query, scaffold, schema
 from .pages import (FREE_HEADINGS, GENERATED, HISTORY_HEADINGS, SKIP_DIRS, SUMMARY_ALIASES, SUMMARY_HEADING,
-                    decision_id, load_pages)
+                    decision_id, load_pages, nfc)
 from .records import Records, cut_message, to_date
+from .sensitive import _PHONE_LABEL, allowed_phone, decode, emails, phones, prepare, scannable  # noqa: F401 (_PHONE_LABEL: testy)
 from .util import Finding, WikiError, git, line_of, plural, read, unreadable_reason, version_key, words
 
 BASELINE = "wiki/checks/baseline.txt"
+# Nálezy, ktoré baseline nikdy neskrýva: opraví ich `wiki build` alebo hovoria, že kontrola niečo neoverila.
+NEVER_KNOWN = ("generated-stale", "not-canonical", "staged", "unreadable", "unscanned")
+WIKI_DIRS = tuple(schema.DIR_TYPES) + SKIP_DIRS + ("records", "checks")
+LOOSE_PAGES = GENERATED + ("wiki/SCHEMA.md",)
 INVARIANTS = invariants.INVARIANTS
-TEXT_EXT = (".md", ".yaml", ".yml", ".txt")
-RAW_EXT = TEXT_EXT + (".eml", ".vtt", ".srt", ".csv", ".json", ".html", ".htm")
 
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
-_PHONE_INTL = re.compile(r"(?<![\w+])\+\d[\d ()/.\-]{6,}\d")
-# Medzery len v riadku ([ \t]*) a každá skupina medzier za niečím povinným: inak by tri `\s*` za sebou
-# pri dlhom rade medzier skúšali všetky rozdelenia (kubický čas) a popis by siahal po číslach o riadky nižšie.
-_PHONE_LABEL = re.compile(
-    r"(?i)(?<!\w)(?:tel|telef[oó]n\w*|phone|mobil\w*|mob)\.?[ \t]*(?:(?:č\.|c\.|number|no\.?)[ \t]*)?"
-    r"(?:[:=][ \t]*)?(\+?\d[\d ()/.\-]{5,}\d)")
 _HASH = re.compile(r"`((?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})`")
 _SAME = re.compile(r"`([^`\n]+)`\s*(?:→|->|=>)\s*`\1`")
 _BULLET = re.compile(r"^[-*]\s+\S")
-_ANCHOR_LINK = re.compile(r"\]\(\s*#([^)\s]+)\s*\)")
+_NESTED = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s")
+_ANCHOR_LINK = re.compile(r"\]\(\s*#([^()\s]+)\s*\)")
 _ANY_LINK = re.compile(r"\]\(\s*(?:<[^<>\n]*>|[^)\s]+)")
 _DATED = re.compile(r"(\b\d{4}-\d{2}-\d{2}\b|^aktualiz)", re.I)
-_ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 
 
 def _mask(value):
@@ -42,15 +39,33 @@ def _digest(value):
     return hashlib.sha1(value.strip().encode("utf-8")).hexdigest()[:10]
 
 
+def _bullets(lines):
+    """[(prvý riadok, celý text)] odrážok prvej úrovne aj s riadkami, na ktoré je odrážka zalomená: po prázdny riadok
+    alebo ďalšiu (aj vnorenú) odrážku."""
+    out, open_ = [], False
+    for line in lines:
+        if _BULLET.match(line):
+            out.append((line, [line]))
+            open_ = True
+        elif not line.strip() or _NESTED.match(line):
+            open_ = False
+        elif open_:
+            out[-1][1].append(line)
+    return [(first, "\n".join(parts)) for first, parts in out]
+
+
 class Checker(object):
     def __init__(self, cfg, today=None):
         self.cfg = cfg
         self.today = today or datetime.date.today()
         self.out = []
         self.records = Records(cfg)
-        self.pages = load_pages(cfg)
+        self._lost = []           # (priečinok wiki, prečo sa nedá prečítať)
+        self.pages = load_pages(cfg, lambda rel, why: self._lost.append((rel, why)))
         self.decisions = {}
         self._local = False
+        self._unscanned = {}      # cesta -> prípona súboru, v ktorom sa e-maily a telefóny hľadať nedajú
+        self._targets = {}        # cesta odkazu -> `_resolved`
         self._real_root = os.path.realpath(cfg.root)
         self._by_real = dict((os.path.realpath(p.path), p) for p in self.pages)   # kotvy iných stránok
 
@@ -82,8 +97,8 @@ class Checker(object):
             return "neexistuje"
         if anchor:
             page = self._by_real.get(os.path.realpath(os.path.join(self.cfg.wiki, path)))
-            if page is not None and anchor not in page.anchors:
-                return "kotva `#%s` na stránke nie je" % anchor
+            if page is not None and nfc(anchor) not in page.anchors:
+                return "kotva `#%s` na stránke nie je%s" % (anchor, page.closest_anchor(anchor))
         return None
 
     def _read(self, rel, level=None, consequence=""):
@@ -108,6 +123,9 @@ class Checker(object):
     # -- kroky -----------------------------------------------------------
     def run(self, staged=False):
         self.config()
+        for rel, why in self._lost:
+            self._unreadable("error", rel, "%s; jeho stránky ani citlivé údaje som nekontroloval" % why)
+        self.unknown_dirs()
         self.index_decisions()
         self.registers()
         self.references()
@@ -131,11 +149,24 @@ class Checker(object):
                          "v obsahu commitu som neskontroloval" % (reason or "git cat-file zlyhal"), detail="staged")
             if entries is not None:
                 self.staged(entries)
+        self.unscanned()
         return self.out
 
     def config(self):
         for problem in self.cfg.problems():
             self.err("config", "wiki/wiki.yaml", problem)
+
+    def unknown_dirs(self):
+        """Stránky mimo priečinkov wiki: nemajú typ, tvar sa im nekontroluje a `catalog.md` ich neuvedie."""
+        found = {}
+        for page in self.pages:
+            if page.section not in WIKI_DIRS and page.relpath not in LOOSE_PAGES:
+                found.setdefault(("wiki/" + page.section).rstrip("/"), []).append(page.relpath)
+        for folder, pages in sorted(found.items()):
+            self.warn("unknown-dir", folder, "%s mimo priečinkov wiki (napr. %s): tvar im nekontrolujem a catalog.md "
+                      "ich neuvedie; presuň ich do %s" % (
+                          plural(len(pages), "stránka", "stránky", "stránok"), pages[0],
+                          ", ".join("%s/" % name for name in sorted(schema.DIR_TYPES))), detail="unknown-dir")
 
     def index_decisions(self):
         for page in self.pages:
@@ -166,6 +197,12 @@ class Checker(object):
                 if "%s: %s" % (ident, msg) in fatal_text:
                     continue
                 self.err("register", reg.relpath, "%s: %s" % (ident, msg))
+        for rel in build.lost_archives(self.cfg, recs):
+            self.warn("register", rel, build.lost_archive(rel), detail="archive-missing")
+        for reg in recs.live.values():
+            problem = build.missing_register(reg)
+            if problem:
+                self.err("not-canonical", reg.relpath, problem, detail="not-canonical")
         if recs.fatal():
             return
         for name in recs.archive:
@@ -178,6 +215,8 @@ class Checker(object):
                 self.err("register", recs.live[name].relpath, "%s je v records/ aj v archive/%s" % (ident, fix))
         for rel, text in sorted(build.planned_registers(recs).items()):
             path = os.path.join(self.cfg.root, rel)
+            if not os.path.isfile(path) and rel.startswith("wiki/records/"):
+                continue            # chýbajúci živý register je ohlásený vyššie, `wiki build` ho nezaloží
             current = self._read(rel, "error", "kanonický tvar som neoveril") if os.path.isfile(path) else None
             if current is False:
                 continue
@@ -301,6 +340,13 @@ class Checker(object):
         if handler and page.has_frontmatter:
             handler(page, meta)
 
+    def _resolved(self, path):
+        """(skutočná cesta, či existuje); na tú istú stránku vedie veľa odkazov, súborový systém sa pýta raz."""
+        if path not in self._targets:
+            full = os.path.realpath(path)
+            self._targets[path] = (full, os.path.exists(full))
+        return self._targets[path]
+
     def links(self, page):
         base = os.path.dirname(page.path)
         root = self._real_root
@@ -310,10 +356,11 @@ class Checker(object):
                 continue
             if not path:
                 if anchor and anchor not in page.anchors:
-                    self.err("broken-anchor", page.relpath, "kotva `#%s` na stránke nie je" % anchor, line,
+                    self.err("broken-anchor", page.relpath, "kotva `#%s` na stránke nie je%s" % (
+                        anchor, page.closest_anchor(anchor)), line,
                              detail=anchor)
                 continue
-            full = os.path.realpath(os.path.join(base, path))
+            full, exists = self._resolved(os.path.join(base, path))
             if not (full + os.sep).startswith(root + os.sep):
                 self.err("broken-link", page.relpath, "odkaz `%s` vedie mimo projektu" % target, line, detail=target)
                 continue
@@ -325,13 +372,14 @@ class Checker(object):
                 self.warn("repo-link", page.relpath, "na repo odkazuj cestou v spätných apostrofoch, nie odkazom (%s)"
                           % target, line, detail=target)
                 continue
-            if not os.path.exists(full):
+            if not exists:
                 self.err("broken-link", page.relpath, "odkaz `%s` nikam nevedie" % target, line, detail=target)
                 continue
             if anchor and full.endswith(".md") and os.path.isfile(full):
                 other = self._by_real.get(full)
                 if other is not None and anchor not in other.anchors:
-                    self.err("broken-anchor", page.relpath, "kotva `#%s` v `%s` nie je" % (anchor, path), line,
+                    self.err("broken-anchor", page.relpath, "kotva `#%s` v `%s` nie je%s" % (
+                        anchor, path, other.closest_anchor(anchor)), line,
                              detail=target)
 
     def page_decision(self, page, meta):
@@ -339,6 +387,9 @@ class Checker(object):
             target = meta.get("superseded_by")
             if not target:
                 self.err("frontmatter", page.relpath, "nahradené rozhodnutie musí mať `superseded_by: D-NNN`")
+            elif target == decision_id(page.relpath):
+                self.err("frontmatter", page.relpath, "`superseded_by: %s` ukazuje na samo seba; napíš ID nového "
+                         "rozhodnutia" % target)
             elif target not in self.decisions:
                 self.err("broken-ref", page.relpath, "`superseded_by: %s` neexistuje" % target, detail=target)
         people = self.records.people_slugs()
@@ -423,21 +474,21 @@ class Checker(object):
         title = next(h[1].strip() for h in h2 if h[1].strip().lower() in SUMMARY_ALIASES)
         if h2[0][1].strip().lower() not in SUMMARY_ALIASES:
             self.warn("shape-order", page.relpath, "sekcia `%s` má byť prvá" % title, detail="shape-order")
-        bullets = [line for line in lines if _BULLET.match(line)]
+        bullets = _bullets(lines)
         if not 3 <= len(bullets) <= 7:
             self.warn("shape-count", page.relpath, "`%s` má %s, má ich mať 3 až 7" % (
                 title, plural(len(bullets), "odrážku", "odrážky", "odrážok")), detail="shape-count")
         others = [h for h in h2 if h[1].strip().lower() not in SUMMARY_ALIASES
                   and h[1].strip().lower() not in FREE_HEADINGS]
-        for bullet in bullets:
-            start = " ".join(bullet.split()[1:6])
+        for first, bullet in bullets:
+            start = " ".join(first.split()[1:6])
             if words(bullet) > 41:
                 self.warn("shape-long", page.relpath, "odrážka vo `%s` má viac než 40 slov: „%s…“" % (
                     title, start), detail=start)
             if others and not _ANY_LINK.search(bullet):
                 self.warn("shape-nolink", page.relpath, "odrážka vo `%s` neodkazuje na detail: „%s…“" % (
                     title, start), detail=start)
-        linked = set(_ANCHOR_LINK.findall("\n".join(lines)))
+        linked = set(nfc(unquote(anchor)) for anchor in _ANCHOR_LINK.findall("\n".join(lines)))
         for _level, heading, anchor, number in others:
             if anchor not in linked:
                 self.warn("shape-uncovered", page.relpath, "sekcia „%s“ nie je spomenutá vo `%s`" % (
@@ -449,7 +500,8 @@ class Checker(object):
         self._reported = set(p.relpath for p in self.pages if p.relpath not in GENERATED
                              and p.section not in SKIP_DIRS)
         self._reported.update(reg.relpath for reg in self.records.all_registers())
-        loaded = dict((p.relpath, p) for p in self.pages if p.unreadable is None)     # text je už v pamäti
+        # Text je už v pamäti; s nulami je to UTF-16 bez BOM, ten dekóduje až `decode`.
+        loaded = dict((p.relpath, p) for p in self.pages if p.unreadable is None and "\0" not in p.text)
         for rel in self._sensitive_scope():
             if rel in loaded:
                 self.sensitive_text(loaded[rel].text, rel, self.err)
@@ -457,33 +509,50 @@ class Checker(object):
                 self.sensitive_file(os.path.join(self.cfg.root, rel), rel)
 
     def _sensitive_scope(self):
-        """Cesty od koreňa súborov na disku, v ktorých sa hľadajú e-maily a telefóny, zoradené."""
-        places = [(self.cfg.wiki, TEXT_EXT)]
-        if self.cfg.scan_raw:
-            places.append((os.path.join(self.cfg.root, "raw"), RAW_EXT))
-        for top, extensions in places:
-            for folder, dirs, files in os.walk(top):
+        """Cesty od koreňa súborov na disku, v ktorých sa hľadajú e-maily a telefóny, zoradené. Súbor, v ktorom sa
+        hľadať nedá, si poznačí do `_unscanned`."""
+        def unreadable(exc):
+            rel = os.path.relpath(getattr(exc, "filename", None) or self.cfg.wiki, self.cfg.root).replace(os.sep, "/")
+            self._unreadable("error", rel, "priečinok sa nedá prečítať (%s); citlivé údaje v jeho súboroch som "
+                             "nekontroloval" % (exc.strerror or exc))
+        for top in ("wiki", "raw") if self.cfg.scan_raw else ("wiki",):
+            for folder, dirs, files in os.walk(os.path.join(self.cfg.root, top), onerror=unreadable):
                 dirs.sort()
+                base = os.path.relpath(folder, self.cfg.root).replace(os.sep, "/")
+                for name in dirs:           # os.walk do nich nevojde
+                    if os.path.islink(os.path.join(folder, name)):
+                        self._note_unscanned("%s/%s" % (base, name), "symlink na priečinok")
                 for name in sorted(files):
-                    if name.endswith(extensions):
-                        yield os.path.relpath(os.path.join(folder, name), self.cfg.root).replace(os.sep, "/")
+                    rel = "%s/%s" % (base, name)
+                    if scannable(name):
+                        yield rel
+                    else:
+                        self._note_unscanned(rel)
 
     def _in_sensitive_scope(self, rel):
-        if rel == BASELINE:
-            return False
-        if rel.startswith("wiki/") and rel.endswith(TEXT_EXT):
-            return True
-        return self.cfg.scan_raw and rel.startswith("raw/") and rel.endswith(RAW_EXT)
+        """Kontrolujú sa e-maily a telefóny v `rel` (wiki/ a raw/, nie outbox/ ani zvyšok projektu)?"""
+        return rel != BASELINE and (rel.startswith("wiki/") or self.cfg.scan_raw and rel.startswith("raw/"))
 
-    @staticmethod
-    def _decode(data):
-        """Text na hľadanie: neplatné UTF-8 sa nahradí (e-mail a číslo sú ASCII, nález sa nestratí);
-        konce riadkov ako pri `read`. Vráti (text, chyba dekódovania alebo None)."""
-        try:
-            text, problem = data.decode("utf-8"), None
-        except UnicodeDecodeError as exc:
-            text, problem = data.decode("utf-8", "replace"), exc
-        return text.replace("\r\n", "\n").replace("\r", "\n"), problem
+    def _note_unscanned(self, rel, kind=None):
+        if not any(part.startswith(".") for part in rel.split("/")):      # .gitkeep, .DS_Store
+            self._unscanned[rel] = kind or os.path.splitext(rel)[1].lower() or "bez prípony"
+
+    def _note_attachments(self, rel, kinds):
+        for number, kind in enumerate(kinds, 1):
+            self._note_unscanned("%s#%d" % (rel, number), kind)
+
+    def unscanned(self):
+        """Jedno upozornenie za všetky súbory, v ktorých sa citlivé údaje hľadať nedajú (PDF, obrázky, …)."""
+        if not self._unscanned:
+            return
+        kinds = {}
+        for kind in self._unscanned.values():
+            kinds[kind] = kinds.get(kind, 0) + 1
+        shown = ", ".join("%s: %d" % pair for pair in sorted(kinds.items(), key=lambda pair: (-pair[1], pair[0])))
+        tops = sorted(set(rel.split("/")[0] for rel in self._unscanned))
+        self.warn("unscanned", tops[0], "v %s neviem hľadať e-maily a telefóny (%s); prejdi ich sám, alebo k nim ulož "
+                  "textový prepis" % (plural(len(self._unscanned), "%d súbore", "%d súboroch", "%d súboroch"), shown),
+                  detail="unscanned")
 
     def sensitive_file(self, path, rel=None, report=None, unreadable=False):
         """E-maily a telefóny v súbore. `report(code, rel, veta, riadok, detail)` mení úroveň nálezu
@@ -495,9 +564,13 @@ class Checker(object):
             return
         try:
             with open(path, "rb") as handle:
-                text, problem = self._decode(handle.read())
-        except OSError as exc:
-            text, problem = None, exc
+                data = handle.read()
+            text, problem, mapped, hidden = decode(data, rel)
+            if unreadable:              # org vrstvu číta nástroj len ako UTF-8, aj UTF-16 je v nej chyba
+                data.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            text, problem, mapped, hidden = None, exc, True, []
+        self._note_attachments(rel, hidden)
         if problem is not None and unreadable:
             why = getattr(problem, "strerror", None) or "nie je to UTF-8 text"
             report("unreadable", rel, "súbor sa nedá prečítať (%s), citlivé údaje v ňom som nekontroloval"
@@ -510,43 +583,46 @@ class Checker(object):
                 self._unreadable("warning", rel, "%s; e-maily a telefóny som hľadal len v znakoch, ktoré sa dali "
                                  "prečítať" % unreadable_reason(problem))
         if text is not None:
-            self.sensitive_text(text, rel, report or self.err)
+            self.sensitive_text(text, rel, report or self.err, mapped)
 
     def _allowed_values(self):
-        allow = set(v.lower() for v in self.cfg.allow_sensitive)
+        allow = set(prepare(v).lower() for v in self.cfg.allow_sensitive)
         # E-maily, ktoré projekt sám nastavil ako autora commitov, sú povolené vždy.
         allow.update(v.lower() for v in (self.cfg.commit_email, self.cfg.guard.get("email")) if isinstance(v, str))
         return allow
 
-    def sensitive_text(self, text, rel, report):
+    def sensitive_text(self, text, rel, report, mapped=True):
+        """`mapped`: riadky textu sú riadky súboru. Dekódovaný e-mail ich nemá: nález je bez čísla riadku a tá istá
+        hodnota (v texte aj v HTML časti) sa hlási raz."""
+        if not mapped:
+            once, seen = report, set()
+
+            def report(code, path, msg, line, detail):
+                if (code, detail) not in seen:
+                    seen.add((code, detail))
+                    once(code, path, msg, None, detail)
         allowed = self.cfg.allowed_domains
         allow = self._allowed_values()
         fix = ("vynechaj ho a miesto v snímke označ" if rel.startswith("raw/") else "odstráň ho")
         fix += ", alebo ho povoľ vo `wiki.yaml: allow_sensitive`"
-        for match in _EMAIL.finditer(text):
-            domain = match.group(1).lower()
-            if match.group(0).lower() in allow or any(domain == d or domain.endswith("." + d) for d in allowed):
+        text = prepare(text)
+        for start, value, domain in emails(text):
+            if value.lower() in allow or any(domain == d or domain.endswith("." + d) for d in allowed):
                 continue
-            report("email", rel, "e-mail mimo povolených domén (%s); %s" % (_mask(match.group(0)), fix),
-                   line_of(text, match.start()), _digest(match.group(0)))
-        seen = set()
-        for regex, group, minimum in ((_PHONE_LABEL, 1, 7), (_PHONE_INTL, 0, 9)):
-            for match in regex.finditer(text):
-                value = match.group(group).strip()
-                if value.lower() in allow or len(re.sub(r"\D", "", value)) < minimum or _ISO_DATE.search(value):
-                    continue
-                where = match.start(group)
-                if any(abs(where - other) < 3 for other in seen):
-                    continue
-                seen.add(where)
+            report("email", rel, "e-mail mimo povolených domén (%s); %s" % (_mask(value), fix),
+                   line_of(text, start), _digest(value))
+        for start, value in phones(text):
+            if not allowed_phone(value, allow):
                 report("phone", rel, "vyzerá to ako telefónne číslo (%s); %s" % (_mask(value), fix),
-                       line_of(text, where), _digest(value))
+                       line_of(text, start), _digest(value))
 
     # -- obsah pripravený na commit (`--staged`) ---------------------------
     def _staged_entries(self):
         """Súbory pripravené na commit: ([(stav, režim, id objektu, cesta)], None), alebo (None, prečo).
-        `--no-renames`: premenovanie je vždy D + A, každý záznam má jednu cestu."""
-        res = git(["diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames"], self.cfg.root, check=False)
+        `--no-renames`: premenovanie je vždy D + A, každý záznam má jednu cestu. `--relative`: cesty od koreňa
+        projektu, aj keď je projekt priečinok väčšieho repa. Zmena samotných práv má stav `m`."""
+        res = git(["diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", "--relative"],
+                  self.cfg.root, check=False)
         if res.returncode != 0:
             return None, " ".join(res.stderr.split()) or "git diff --cached zlyhal"
         parts = res.stdout.split("\0")
@@ -555,7 +631,8 @@ class Checker(object):
             meta = parts[i].lstrip(":").split(" ")
             if len(meta) < 5 or not meta[4]:
                 return None, "nečakaný výstup git diff --cached"
-            out.append((meta[4][0], meta[1], meta[3], parts[i + 1]))
+            status = "m" if meta[4][0] == "M" and meta[2] == meta[3] else meta[4][0]
+            out.append((status, meta[1], meta[3], parts[i + 1]))
         return out, None
 
     def _blobs(self, shas):
@@ -586,9 +663,13 @@ class Checker(object):
         """Pre-commit číta súbory z disku, commit ale berie obsah z indexu. Súbor v rozsahu skenu, ktorého
         verzia pripravená na commit sa líši od disku, sa prehľadá z indexu s rovnakými pravidlami a kľúčmi.
         Vráti False, keď git obsah nevydal (volajúci to ohlási ako chybu), inak True."""
-        wanted = [(sha, path) for status, mode, sha, path in entries
-                  if status != "D" and mode in ("100644", "100755") and sha.strip("0")
-                  and self._in_sensitive_scope(path)]
+        files = [(sha, path) for status, mode, sha, path in entries
+                 if status != "D" and mode in ("100644", "100755") and sha.strip("0")
+                 and self._in_sensitive_scope(path)]
+        for _sha, path in files:
+            if not scannable(path):
+                self._note_unscanned(path)
+        wanted = [(sha, path) for sha, path in files if scannable(path)]
         if not wanted:
             return True
         blobs = self._blobs(sorted(set(sha for sha, _path in wanted)))
@@ -610,13 +691,15 @@ class Checker(object):
                 if finding.key not in seen:
                     seen.add(finding.key)
                     self._add(finding)
-            self.sensitive_text(self._decode(blobs[sha])[0], rel, report)
+            text, _problem, mapped, hidden = decode(blobs[sha], rel)
+            self._note_attachments(rel, hidden)
+            self.sensitive_text(text, rel, report, mapped)
         return True
 
     # -- generované súbory, invarianty, rozpočty --------------------------
     def generated(self):
-        if self.records.fatal():
-            return
+        if self.records.fatal() or self._lost or not all(reg.exists for reg in self.records.live.values()):
+            return          # z neúplných údajov by prehľady vyšli iné; príčina je ohlásená
         for rel, text in sorted(build.generate(self.cfg, self.records, self.pages).items()):
             path = os.path.join(self.cfg.root, rel)
             if not os.path.isfile(path) or self._read(rel) != text:    # nečitateľný súbor build prepíše
@@ -783,6 +866,12 @@ class Checker(object):
             self.warn("many-files", "wiki", "commit mení %s wiki (hranica %d): fakt má byť "
                       "zapísaný raz, na jednej stránke" % (plural(len(files), "existujúcu stránku",
                                                                  "existujúce stránky", "existujúcich stránok"), limit), detail="many-files")
+        for status, _mode, _sha, path in entries:
+            if (status in "MDT" and path.startswith(("raw/", "wiki/sources/"))
+                    and not os.path.basename(path).startswith(".")):        # raw/.gitkeep
+                self.warn("immutable", path, "commit %s uložený zdroj; `raw/` a `sources/` sa po zapísaní nemenia "
+                          "(výnimka: vynechanie citlivého údaja), opravu zapíš do témy alebo ako nový zdroj"
+                          % ("maže" if status == "D" else "mení"), detail="immutable")
 
 
 def org_summary(warnings):
@@ -806,6 +895,17 @@ def org_summary(warnings):
     return ("pozor: %s (%s); commit to neblokuje, podrobnosti vypíše `tools/wiki/wiki check`" % (head, why))
 
 
+def immutable_summary(warnings):
+    """Jeden riadok pre `check --staged --quiet` (hook pre-commit) o zmenených uložených zdrojoch, alebo None."""
+    paths = [f.path for f in warnings if f.code == "immutable"]
+    if not paths:
+        return None
+    shown = ", ".join(paths[:3]) + (", …" if len(paths) > 3 else "")
+    return ("pozor: commit mení alebo maže %s (%s), ktoré majú ostať nemenné; commit to neblokuje, podrobnosti vypíše "
+            "`tools/wiki/wiki check --staged`" % (plural(len(paths), "uložený zdroj", "uložené zdroje",
+                                                        "uložených zdrojov"), shown))
+
+
 def load_baseline(cfg):
     path = os.path.join(cfg.root, BASELINE)
     if not os.path.isfile(path):
@@ -814,11 +914,21 @@ def load_baseline(cfg):
         text = read(path)
     except (OSError, ValueError):       # `Checker.baseline` to ohlási; skryť sa nedá nič
         return set()
-    return set(line for line in text.split("\n") if line and not line.startswith("#"))
+    return set(line for line in text.split("\n") if line and not line.startswith("#")
+               and line.split("|")[0] not in NEVER_KNOWN)
+
+
+def not_stored(findings):
+    """Veta o nálezoch, ktoré `--update-baseline` nezapísal, alebo None."""
+    skipped = [f.code for f in findings if f.code in NEVER_KNOWN]
+    if not skipped:
+        return None
+    return ("%s som nezapísal (%s): baseline ich neskrýva; pusti `wiki build`, ostatné vypíše `wiki check`"
+            % (plural(len(skipped), "nález", "nálezy", "nálezov"), ", ".join(sorted(set(skipped)))))
 
 
 def save_baseline(cfg, findings):
-    keys = sorted(set(f.key for f in findings if not (f.code == "unreadable" and f.path == BASELINE)))
+    keys = sorted(set(f.key for f in findings if f.code not in NEVER_KNOWN))
     path = os.path.join(cfg.root, BASELINE)
     try:
         read(path)
@@ -835,17 +945,20 @@ def save_baseline(cfg, findings):
 
 def changed_files(cfg):
     # -z: cesty sú doslovné (aj s diakritikou) a oddelené nulou; pri premenovaní nasleduje pôvodná cesta.
-    res = git(["status", "--porcelain", "--untracked-files=all", "-z"], cfg.root, check=False)
-    if res.returncode != 0:
+    res = git(["status", "--porcelain", "--untracked-files=all", "-z", "--", "."], cfg.root, check=False)
+    prefix = git(["rev-parse", "--show-prefix"], cfg.root, check=False)
+    if res.returncode != 0 or prefix.returncode != 0:
         return None
     out = set()
+    top = prefix.stdout[:-1] if prefix.stdout.endswith("\n") else prefix.stdout   # projekt v podpriečinku repa: `sub/`
     entries = res.stdout.split("\0")
     pos = 0
     while pos < len(entries):
         entry = entries[pos]
         pos += 1
         if len(entry) > 3:
-            out.add(entry[3:])
+            if entry[3:].startswith(top):
+                out.add(entry[3 + len(top):])
             if entry[0] in "RC":
                 pos += 1
     return out

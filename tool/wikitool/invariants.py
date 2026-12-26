@@ -42,7 +42,7 @@ def parse(text):
         items.append(item)
         extra = set(item) - set(FIELDS)
         if extra:
-            problems.append("%s: neznáme pole %s" % (ident, ", ".join(sorted(extra))))
+            problems.append("%s: neznáme pole %s" % (ident, ", ".join(sorted(str(key) for key in extra))))
         if not isinstance(item.get("question"), str) or not item.get("question").strip():
             problems.append("%s: chýba `question`" % ident)
         for field in ("must_contain", "must_not_contain", "depends"):

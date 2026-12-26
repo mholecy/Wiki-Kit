@@ -262,7 +262,7 @@ class PersonAliasFilterTest(CliBase):
         self.assertEqual(ids(self.wiki("questions", "--ask", "Peťo")[1]), ["Q-001"])
         self.assertEqual(ids(self.wiki("questions", "--owner", "Nováková")[1]), ["Q-001"])
 
-    def test_ambiguous_alias_is_error_and_unknown_keeps_behaviour(self):
+    def test_ambiguous_alias_and_unknown_person_are_errors(self):
         self.put("wiki/records/people.yaml", read(self.path("wiki/records/people.yaml"))
                  + "\n- {slug: jana-mala, kind: person, name: Jana Malá, aliases: [Janka]}\n")
         for args in (["tasks", "--owner", "Janka"], ["questions", "--ask", "Janka"]):
@@ -273,8 +273,8 @@ class PersonAliasFilterTest(CliBase):
             self.assertNotIn("Traceback", out)
         self.assertEqual(ids(self.wiki("tasks", "--owner", "jana-novakova")[1]), ["A1"])
         code, out = self.wiki("tasks", "--owner", "nikto-taky")
-        self.assertEqual(code, 0, out)
-        self.assertIn("-- 0 úloh", out)
+        self.assertEqual(code, 2, out)
+        self.assertIn("`--owner nikto-taky`: osobu nepoznám", out)
 
 
 # --- C1: diakritika a viac slov vo find -----------------------------------------------------
@@ -312,7 +312,9 @@ class FindFoldingTest(CliBase):
         out = self.wiki("find", "Nováková PR")[1]
         self.assertIn("+ PR  (v súbore všetky slová)", out)
         self.assertNotIn("wiki/topics/sklad.md", out)
-        self.assertIn("-- 0 úloh", self.wiki("tasks", "--owner", "Nováková PR")[1])
+        code, out = self.wiki("tasks", "--owner", "Nováková PR")
+        self.assertEqual(code, 2, out)
+        self.assertIn("osobu nepoznám", out)
         self.assertIn("slug jana-novakova", self.wiki("find", "jana-nováková")[1])
 
     def test_full_name_stays_one_term(self):

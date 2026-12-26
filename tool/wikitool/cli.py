@@ -53,6 +53,8 @@ def cmd_check(args):
         count = check.save_baseline(cfg, findings)
         print("baseline zapísaný: %s v %s" % (plural(count, "známy nález", "známe nálezy", "známych nálezov"),
                                               check.BASELINE))
+        if check.not_stored(findings):
+            print(check.not_stored(findings))
         return 0
     known = check.load_baseline(cfg)
     fresh = [f for f in findings if f.key not in known]
@@ -69,8 +71,10 @@ def cmd_check(args):
     if not args.quiet:
         for finding in warnings:
             print(finding.render())
-    elif check.org_summary(warnings):
-        print(check.org_summary(warnings))
+    else:
+        for line in (check.org_summary(warnings), check.immutable_summary(warnings)):
+            if line:
+                print(line)
     hidden = len(findings) - len([f for f in findings if f.key not in known])
     tail = ", známych z baseline skrytých: %d" % hidden if hidden else ""
     summary = "wiki check: chýb %d, upozornení %d%s" % (len(errors), len(warnings), tail)
@@ -283,7 +287,8 @@ def parser():
     p.add_argument("--all", action="store_true", help="aj archív")
     p.add_argument("--ask", help="kto vie odpovedať")
     p.add_argument("--owner", help="kto odpoveď zháňa")
-    p.add_argument("--blocks")
+    p.add_argument("--blocks", help="brána alebo ID, ktoré otázka drží")
+    p.add_argument("--status", choices=schema.QUESTION_STATUS)
     p.add_argument("--id", action="append", nargs="+", help=IDS_HELP)
     p.add_argument("-v", "--verbose", action="store_true", help="aj zdroje")
     p.set_defaults(func=cmd_questions)
@@ -361,12 +366,54 @@ def parser():
     return top
 
 
+def _os_error(exc):
+    """`<súbor>: <dôvod>` z chyby systému; bez názvu súboru len dôvod."""
+    reason = exc.strerror or str(exc) or exc.__class__.__name__
+    names = " -> ".join(str(name) for name in (exc.filename, exc.filename2) if name is not None)
+    return "%s: %s" % (names, reason) if names else reason
+
+
+def _flush(stream):
+    if stream is not None:          # None: spustené so zatvoreným deskriptorom (`wiki … >&-`)
+        stream.flush()
+
+
+def _drop_output():
+    """Výstup, ktorý sa nedá zapísať (rúru za `wiki tasks | head` už nikto nečíta, plný disk), zahodí;
+    inak by sa interpret pri konci sťažoval, že ho nezapísal."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            _flush(stream)
+        except OSError:
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, stream.fileno())
+            os.close(null)
+
+
 def main(argv=None):
+    """Kód príkazu. Neznáma výnimka je chyba nástroja a ostáva tracebackom."""
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):
             pass
+    try:
+        try:
+            return _run(argv)
+        finally:
+            _flush(sys.stdout)      # zavretú rúru treba zistiť tu, nie až pri konci interpreta
+    except BrokenPipeError:
+        _drop_output()
+        return 141                  # 128 + SIGPIPE, ako iné príkazy v rúre
+    except KeyboardInterrupt:
+        return 130
+    except OSError as exc:
+        _drop_output()
+        print("wiki: %s; príkaz som nedokončil" % _os_error(exc), file=sys.stderr)
+        return 2
+
+
+def _run(argv):
     top = parser()
     args = top.parse_args(argv)
     if not getattr(args, "func", None):

@@ -1,6 +1,8 @@
 """Registre v `wiki/records/` a `wiki/archive/`: načítanie, validácia, kanonický zápis."""
 import bisect
+import collections.abc
 import datetime
+import functools
 import os
 import re
 
@@ -13,9 +15,43 @@ LIST_KINDS = ("slugs", "refs", "links", "paths", "rootpaths", "strs", "items")
 BLOCK_LIST_KINDS = ("items",)
 
 
+# Čím PyYAML padne nad hodnotou, ktorá nesedí so značkou či tvarom (`!!timestamp x`, `!!bool x`, `!!int ''`,
+# `2026-13-45`, `"\UFFFFFFFF"`): konštruktor ani scanner to na YAMLError neprekladá.
+_VALUE_ERRORS = (AttributeError, LookupError, TypeError, ValueError, ArithmeticError)
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _value_error(exc):
+    """`ValueError` hovorí, čo je zle (`month must be in 1..12`); text ostatných
+    výnimiek je o vnútre Pythonu (`'NoneType' object has no …`), preto ho nahradí veta."""
+    if isinstance(exc, ValueError):
+        return str(exc)
+    if isinstance(exc, ArithmeticError):
+        return "hodnota je mimo rozsahu"
+    return "hodnota nesedí so svojou značkou (`!!…`)"
+
+
 class _StrictLoader(yaml.SafeLoader):
     """SafeLoader, ktorý odmietne dvakrát uvedený kľúč (PyYAML by inak prvú hodnotu ticho zahodil)
     a kotvy s aliasmi (`&x`, `*x`): wiki ich nepoužíva a aliasová bomba by načítanie zahltila."""
+
+    def construct_object(self, node, deep=False):
+        try:
+            return super(_StrictLoader, self).construct_object(node, deep)
+        except _VALUE_ERRORS as exc:
+            raise yaml.constructor.ConstructorError(None, None, _value_error(exc), node.start_mark) from None
+
+    def construct_scalar(self, node):
+        """Dvojicu náhradných znakov z JSON (`\\ud83d\\ude00`) spojí na jeden znak; samotný náhradný znak
+        sa do súboru zapísať nedá, preto je to chyba YAML."""
+        value = super(_StrictLoader, self).construct_scalar(node)
+        if isinstance(value, str) and _SURROGATE.search(value):
+            try:
+                return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+            except UnicodeDecodeError:
+                raise yaml.constructor.ConstructorError(None, None, "text má náhradný znak Unicode bez dvojice "
+                                                        "(`\\ud800` až `\\udfff`)", node.start_mark) from None
+        return value
 
     def compose_node(self, parent, index):
         event = self.peek_event()
@@ -40,14 +76,33 @@ def _strict_mapping(loader, node):
 _StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _strict_mapping)
 
 
-def strict_load(text):
+class _RecordingLoader(_StrictLoader):
+    """Popri načítaní si zapíše tokeny, aby kontrola mriežok nemusela ten istý text skenovať znova.
+    Po úspešnom načítaní sú to tie isté tokeny, aké dá `yaml.scan`."""
+
+    def __init__(self, stream, recorded):
+        self.recorded = recorded
+        super(_RecordingLoader, self).__init__(stream)
+
+    def get_token(self):
+        token = super(_RecordingLoader, self).get_token()
+        self.recorded.append(token)
+        return token
+
+
+def strict_load(text, tokens=None):
     """YAML z wiki: bez dvakrát uvedeného kľúča, bez kotiev a aliasov. Každá chyba je `yaml.YAMLError`
-    (aj priveľmi hlboké vnorenie, ktoré by inak skončilo tracebackom RecursionError); `ValueError` ostáva
-    pre neplatný znak či dátum ako pri `yaml.safe_load`."""
+    (aj priveľmi hlboké vnorenie, neplatný dátum či hodnota, ktorá nesedí so svojou značkou, ktoré by inak
+    skončili inou výnimkou). Do zoznamu `tokens` doplní tokeny textu pre `cut_by_hash`."""
+    def loader(stream):
+        return _StrictLoader(stream) if tokens is None else _RecordingLoader(stream, tokens)
+
     try:
-        return yaml.load(text, Loader=_StrictLoader)  # noqa: S506 - odvodený od SafeLoader
+        return yaml.load(text, Loader=loader)  # noqa: S506 - odvodený od SafeLoader
     except RecursionError:
         raise yaml.YAMLError("YAML je vnorený priveľmi hlboko") from None
+    except _VALUE_ERRORS as exc:
+        raise yaml.YAMLError(_value_error(exc)) from None
 
 
 _BLOCK_COMMENT = re.compile(r"[|>][-+0-9]*[ \t]+#")
@@ -70,17 +125,19 @@ def _comments(text, spans, own_line=False):
     starts = [start for start, _end in spans]
     offset = 0
     for number, line in enumerate(text.split("\n")):
+        if "#" not in line:
+            offset += len(line) + 1
+            continue
         for piece in _SUBLINE.split(line):
-            for col, char in enumerate(piece):
-                if char != "#" or (col and piece[col - 1] not in " \t"):
-                    continue
+            col = piece.find("#")
+            while col >= 0:
                 pos = offset + col
                 inside = bisect.bisect_right(starts, pos) - 1        # skaláre idú v texte po sebe
-                if inside >= 0 and pos < spans[inside][1]:
-                    continue
-                if bool(piece[:col].strip(" \t")) != own_line:
-                    out.append((pos, number))
-                break           # zvyšok kúska riadku je komentár
+                if (not col or piece[col - 1] in " \t") and not (inside >= 0 and pos < spans[inside][1]):
+                    if bool(piece[:col].strip(" \t")) != own_line:
+                        out.append((pos, number))
+                    break       # zvyšok kúska riadku je komentár
+                col = piece.find("#", col + 1)
             offset += len(piece) + 1        # kúsky delí jeden znak, za posledným je `\n`
     return out
 
@@ -103,7 +160,7 @@ def _starts_value(token, after):
     return isinstance(token, yaml.ValueToken) and isinstance(after, yaml.BlockEntryToken)
 
 
-def cut_by_hash(text, first_line=1, comments=False):
+def cut_by_hash(text, first_line=1, comments=False, tokens=None):
     """Hodnoty, z ktorých YAML na tom istom riadku odrezal ` #` a všetko za ním.
 
     YAML číta ` #` ako začiatok komentára, takže `title: PR #22 sa dokončí` dá len `PR`,
@@ -114,11 +171,13 @@ def cut_by_hash(text, first_line=1, comments=False):
     alebo za kľúčom, ktorého hodnota začína na ďalšom riadku; hodnota je celá, ale kanonický
     zápis registra by komentár zahodil).
     Mriežka v úvodzovkách, v bloku (`|`, `>`), bez medzery pred ňou (URL s kotvou)
-    a komentár na vlastnom riadku nevadia.
+    a komentár na vlastnom riadku nevadia. `tokens` sú tokeny textu zo `strict_load`, ak ich volajúci má.
     """
+    if "#" not in text:
+        return []
     try:
-        tokens = list(yaml.scan(text, Loader=yaml.SafeLoader))
-    except (yaml.YAMLError, ValueError):
+        tokens = list(yaml.scan(text, Loader=yaml.SafeLoader)) if tokens is None else tokens
+    except (yaml.YAMLError,) + _VALUE_ERRORS:
         return []       # nečitateľný YAML hlási ten, kto ho načítava
     keyed = []          # (token, kľúč, ktorému patrí, je to sám kľúč)
     key, want_key, owners = None, False, []
@@ -291,6 +350,7 @@ class Register(object):
         self.problems = []       # (id alebo None, veta)
         self.cut = []            # (riadok, kľúč, hodnota) odrezané mriežkou
         self.loaded = False      # súbor sa prečítal ako zoznam položiek (aj keď niektoré majú chybu)
+        self._data = None        # čo YAML načítal zo súboru, pred normalizáciou
         try:
             self.text = read(path) if self.exists else ""
         except (OSError, ValueError) as exc:
@@ -310,14 +370,16 @@ class Register(object):
             if lines[idx].startswith("#"):
                 self.header.append(lines[idx].rstrip())
             idx += 1
+        # Za hlavičkou bez mriežky niet čo hľadať. Zalomenie, ktoré pozná len YAML, môže mať hodnotu aj v hlavičke.
+        tokens = [] if any("#" in line for line in lines[idx:]) or _SUBLINE.search("\n".join(lines[:idx])) else None
         try:
-            data = strict_load(self.text)
+            data = self._data = strict_load(self.text, tokens)
         except (yaml.YAMLError, ValueError) as exc:
             self.fatal.append("YAML sa nedá prečítať (text s dvojbodkou, mriežkou alebo otáznikom daj do "
                               "úvodzoviek): %s" % " ".join(str(exc).split()))
             return
         # Odrezanú hodnotu by kanonický zápis uložil skrátenú a zvyšok textu by zmizol.
-        self.cut = cut_by_hash(self.text, comments=True)
+        self.cut = cut_by_hash(self.text, comments=True, tokens=tokens) if tokens is not None else []
         for cut in self.cut:
             self.fatal.append(self.cut_text(*cut))
         if data is None:
@@ -333,7 +395,8 @@ class Register(object):
                 continue
             ident = raw.get(self.key)
             item, problems = validate_fields(self.spec["fields"], raw)
-            label = ident if isinstance(ident, str) else None
+            # `"A1 "` a `A1` je tá istá položka: do registra sa zapíše bez medzier okolo
+            label = (ident.strip() or ident) if isinstance(ident, str) else None
             if label is None:
                 self.fatal.append("položka č. %d nemá textové `%s`" % (pos, self.key))
                 continue
@@ -349,7 +412,8 @@ class Register(object):
                 self.problems.append((label, problem))
             item.setdefault(self.key, label)
             self.items.append(item)
-        self._stray_comments(idx)
+        if tokens is not None:
+            self._stray_comments(idx, tokens)
 
     def _extra(self, item):
         out = []
@@ -363,12 +427,11 @@ class Register(object):
             out.append("`%s` musí byť slug: malé písmená bez diakritiky, číslice a pomlčky" % ident)
         return out
 
-    def _stray_comments(self, first):
+    def _stray_comments(self, first, tokens):
         """Komentár na vlastnom riadku za hlavičkou (od riadku `first`) by kanonický zápis zahodil.
 
         Rozhoduje poloha mriežky voči skalárom, nie text: `# x` vnútri bloku `|-` či viacriadkovej hodnoty
         v úvodzovkách je obsah, rovnaký text na vlastnom riadku mimo hodnoty je komentár."""
-        tokens = yaml.scan(self.text, Loader=yaml.SafeLoader)   # yaml.load ten istý text práve prečítal
         lines = self.text.split("\n")
         reported = set()        # riadok s viacerými komentármi (za `\u2028` a pod.) stačí uviesť raz
         for _pos, number in _comments(self.text, _scalar_spans(tokens), own_line=True):
@@ -377,12 +440,17 @@ class Register(object):
                 self.fatal.append("komentár mimo hlavičky súboru by sa pri zápise stratil: %s"
                                   % lines[number].strip()[:60])
 
+    def error_count(self):
+        """Počet chýb v súbore; chyba poľa, ktorá je aj medzi `fatal`, sa počíta raz."""
+        return len(set(self.fatal) | set("%s: %s" % pair for pair in self.problems))
+
     def closed(self, item):
         rule = self.spec.get("closed")
         return bool(rule) and item.get(rule[0]) in rule[1]
 
     def canonical(self, items=None):
-        return canonical_text(self.name, self.header, self.items if items is None else items)
+        return canonical_text(self.name, self.header, self.items if items is None else items,
+                              known=(self.text, self._data))
 
 
 _BREAKS = "\n\x85\u2028\u2029"       # zalomenia riadku podľa YAML
@@ -402,6 +470,18 @@ _Dumper.add_representer(str, _represent_str)
 
 
 def _scalar(value):
+    """Zápis hodnoty na jeden riadok. Opakované hodnoty (vlastník, stav, dátum) sa pamätajú."""
+    if type(value) is list and all(type(v) is str for v in value):
+        return _scalar_text(tuple(value))
+    return _scalar_text(value) if type(value) in (str, int, datetime.date) else _dump_scalar(value)
+
+
+@functools.lru_cache(maxsize=4096)
+def _scalar_text(value):
+    return _dump_scalar(list(value) if type(value) is tuple else value)
+
+
+def _dump_scalar(value):
     out = yaml.dump(value, Dumper=_Dumper, default_flow_style=True, allow_unicode=True, width=10 ** 9)
     if out.endswith("\n...\n"):
         out = out[:-5]
@@ -427,8 +507,11 @@ def _emit_field(name, value, kind, pad):
     return ["%s%s: %s" % (pad, name, _scalar(value))]
 
 
-def canonical_text(name, header, items):
-    """Jediný povolený tvar registra: pevné poradie polí, položky podľa ID."""
+def canonical_text(name, header, items, known=(None, None)):
+    """Jediný povolený tvar registra: pevné poradie polí, položky podľa ID.
+
+    Text sa vždy overí: čo z neho YAML načíta, musia byť presne `items`. `known` je (text, čo z neho YAML
+    načítal); zhodný text dá to isté, preto sa nečíta druhý raz."""
     spec = schema.REGISTERS[name]
     key = spec["key"]
     blocks = []
@@ -442,7 +525,7 @@ def canonical_text(name, header, items):
         blocks.append("\n".join(lines))
     head = "\n".join(header) + "\n\n" if header else ""
     text = head + ("\n\n".join(blocks) if blocks else "[]") + "\n"
-    back = yaml.safe_load(text) or []
+    back = (known[1] if text == known[0] else yaml.safe_load(text)) or []
     expect = sorted(items, key=lambda it: natural_key(it[key]))
     if back != [_plain(it) for it in expect]:
         raise AssertionError("kanonický zápis registra %s nie je verný; nahlás chybu nástroja" % name)
@@ -453,24 +536,49 @@ def _plain(item):
     return dict(item)
 
 
+class _Archive(collections.abc.Mapping):
+    """Archívne registre ako slovník (názov -> `Register`). Súbor sa načíta až pri prvom použití: archív len
+    rastie a väčšina príkazov ho nepotrebuje."""
+
+    def __init__(self, cfg):
+        self._root = cfg.root
+        self._loaded = {}
+
+    def __getitem__(self, name):
+        if name not in schema.ARCHIVED:
+            raise KeyError(name)
+        if name not in self._loaded:
+            rel = "wiki/archive/%s.yaml" % name
+            self._loaded[name] = Register(name, os.path.join(self._root, rel), rel)
+        return self._loaded[name]
+
+    def __contains__(self, name):       # predvolené `in` by register načítalo
+        return name in schema.ARCHIVED
+
+    def __iter__(self):
+        return iter(schema.ARCHIVED)
+
+    def __len__(self):
+        return len(schema.ARCHIVED)
+
+
 class Records(object):
     """Všetky registre projektu s indexmi na overovanie odkazov.
 
-    Registre sa po načítaní nemenia, preto sa indexy (`ids`, `people_slugs`, `holding`) počítajú raz."""
+    Registre sa po načítaní nemenia, preto sa indexy (`ids`, `people_slugs`, `holding`) počítajú raz.
+    Živé registre sa načítajú hneď, archív až keď ho niekto použije; `fatal()` a `all_registers()` ho
+    načítajú vždy, takže jeho chyba sa pri `build` a `check` nestratí."""
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.live = {}
-        self.archive = {}
+        self.archive = _Archive(cfg)
         self._ids = {}
         self._people = None
         self._holding = None
         for name in schema.REGISTERS:
             rel = "wiki/records/%s.yaml" % name
             self.live[name] = Register(name, os.path.join(cfg.root, rel), rel)
-        for name in schema.ARCHIVED:
-            rel = "wiki/archive/%s.yaml" % name
-            self.archive[name] = Register(name, os.path.join(cfg.root, rel), rel)
 
     def all_registers(self):
         return list(self.live.values()) + list(self.archive.values())

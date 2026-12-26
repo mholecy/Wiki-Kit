@@ -3,12 +3,11 @@
 Len číta: žiadny zápis, žiadny `wiki build`. Projekt, ktorý sa nedá prečítať, agendu nezhodí.
 """
 import datetime
-import difflib
 
 from . import config, schema
 from .org import Org
 from .pages import Page, decision_id, list_pages
-from .query import _same_word
+from .query import match_people, similar
 from .records import Records
 from .util import WikiError, natural_key, plural
 
@@ -37,7 +36,7 @@ def _load_project(path):
         if not reg.loaded:
             raise Unavailable("register %s sa nedá načítať (%s); spusti tam `wiki check`"
                               % (reg.relpath, "; ".join(reg.fatal)))
-        count = len(set(reg.fatal) | set("%s: %s" % pair for pair in reg.problems))
+        count = reg.error_count()
         if count:
             remarks.append("register %s má chyby (%d); položky vypisujem, ale niektoré môžu chýbať alebo byť "
                            "neúplné; spusti tam `wiki check`" % (reg.relpath, count))
@@ -62,20 +61,15 @@ def resolve(term, people):
     """Slug podľa slugu, mena alebo aliasu (ako `wiki find`). Neznámy je chyba s návrhom podobných."""
     if term in people:
         return term
-    hits = sorted(slug for slug, (_name, forms) in people.items()
-                  if term.lower() == slug.lower() or any(_same_word(term, form, True) for form in forms))
+    known = dict((slug, forms) for slug, (_name, forms) in people.items())
+    hits = match_people(term, known)
     if len(hits) == 1:
         return hits[0]
     if hits:
         raise WikiError("`%s` je nejednoznačné: %s; zadaj slug" % (term, ", ".join(hits)))
-    names = dict((slug, slug) for slug in people)
-    for slug, (_name, forms) in people.items():
-        for form in forms:
-            names.setdefault(form, slug)
-    close = difflib.get_close_matches(term, list(names), n=5, cutoff=0.6)
-    similar = sorted(set(names[c] for c in close))
+    close = similar(term, known)
     raise WikiError("`%s` nepoznám (ľudia z org vrstvy a projektov)%s" % (
-        term, "; podobné: %s" % ", ".join(similar) if similar else "; podobný slug nie je"))
+        term, "; podobné: %s" % ", ".join(close) if close else "; podobný slug nie je"))
 
 
 def _projects(cfg, org_path):
@@ -130,7 +124,14 @@ def run(cfg, term, org_path=None, verbose=False, today=None):
                     % (name, people_reg.relpath, "; ".join(people_reg.fatal) or "neznámy dôvod"))
             notes.append("poznámka: %s" % line)
             trouble.append(line)
-        decisions, broken = _open_decisions(pcfg)
+        try:
+            decisions, broken = _open_decisions(pcfg)
+        except (WikiError, OSError) as exc:         # nečitateľný priečinok nesmie zhodiť celú agendu
+            decisions, broken = [], []
+            line = "%s: rozhodnutia sa nedajú prečítať (%s); v agende chýbajú" % (
+                name, getattr(exc, "strerror", None) or exc)
+            notes.append("poznámka: %s" % line)
+            trouble.append(line)
         if broken:
             notes.append("poznámka: %s: %s s chybnou hlavičkou som vynechal (%s); spusti tam `wiki check`"
                          % (name, plural(len(broken), "rozhodnutie", "rozhodnutia", "rozhodnutí"), ", ".join(broken)))

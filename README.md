@@ -38,7 +38,7 @@ tools/wiki/wiki check
 ```
 tool/wiki init <cesta> --name "<názov>" [--repo <priečinok repa tímu>] [--email <autor commitov>]
 ```
-Založí priečinok s `wiki/`, `raw/`, `outbox/`, kópiou nástroja v `tools/wiki/`, skillmi v `.claude/skills/`, hookmi a prvým commitom. Keď sa do `.claude/skills/` zapísať nedá (sandbox agenta), vypíše príkaz, ktorý treba spustiť v termináli. Bez `--email` vezme `git config user.email` platný pre cieľový priečinok; keď ani ten nie je, autor commitov sa nekontroluje a veta o ňom v `CLAUDE.md` chýba. Keď sa nepodarí skopírovať nástroj, skončí kódom 1 a vypíše príkaz, ktorý založenie dokončí (`<kit>/tool/wiki --root <cesta> upgrade` a prvý commit). `--no-commit` prvý commit vynechá; `--kit <cesta>` povie, kde je kit, keď sa `init` nespúšťa z neho. Cieľový priečinok nemusí byť prázdny: `init` ho odmietne, len keď už obsahuje `wiki/`, `CLAUDE.md` alebo `tools/wiki/` (vtedy patrí na rad `--adopt`), alebo `wiki/wiki.yaml` (vtedy `wiki upgrade`). Potom v projekte doplň:
+Založí priečinok s `wiki/`, `raw/`, `outbox/`, kópiou nástroja v `tools/wiki/`, skillmi v `.claude/skills/`, hookmi a prvým commitom; do neho idú len súbory, ktoré `init` zapísal. Keď sa do `.claude/skills/` zapísať nedá (sandbox agenta), vypíše príkaz, ktorý treba spustiť v termináli. Bez `--email` vezme `git config user.email` platný pre cieľový priečinok; keď ani ten nie je, autor commitov sa nekontroluje a veta o ňom v `CLAUDE.md` chýba. Keď sa nepodarí skopírovať nástroj, skončí kódom 1 a vypíše príkaz, ktorý založenie dokončí (`<kit>/tool/wiki --root <cesta> upgrade` a prvý commit). `--no-commit` prvý commit vynechá; `--kit <cesta>` povie, kde je kit, keď sa `init` nespúšťa z neho. Cieľový priečinok nemusí byť prázdny: `init` ho odmietne, len keď už obsahuje `wiki/`, `CLAUDE.md` alebo `tools/wiki/` (vtedy patrí na rad `--adopt`), alebo `wiki/wiki.yaml` (vtedy `wiki upgrade`), alebo keď `tools` je odkaz (symlink) mimo projektu. Existujúce súbory ostanú, ako boli, aj tie pripravené na commit; do existujúceho `.gitignore` doplní chýbajúce riadky a v prvom commite ho vynechá, ak v ňom boli necommitnuté zmeny. Doménu z e-mailu autora pridá medzi povolené, okrem verejnej pošty (`gmail.com`, `azet.sk`, …). Potom v projekte doplň:
 1. popis projektu a pravidlo dôvernosti v `CLAUDE.md`,
 2. brány, povolené e-mailové domény a prípadne stráž repa vo `wiki/wiki.yaml`,
 3. ľudí a systémy vo `wiki/records/`.
@@ -60,10 +60,10 @@ Vlastník vedie viac projektov a tí istí ľudia a systémy sú vo viacerých. 
   README.md             čo sem patrí: len ľudia, systémy a pravidlá firmy, žiadne dáta klientov ani projektov
 ```
 - `wiki init-org <cesta> [--email …]` (z kitu aj z projektu) založí kostru, git bez remote a prvý commit; neprázdny priečinok odmietne.
-- Projekt sa na ňu odkáže kľúčom `org: <cesta>` vo `wiki/wiki.yaml` (absolútna alebo relatívna ku koreňu projektu; `null` alebo bez kľúča = bez org vrstvy) a vlastník ho zapíše do `org.yaml` (nástroj `org.yaml` nemení).
+- Projekt sa na ňu odkáže kľúčom `org: <cesta>` vo `wiki/wiki.yaml` (absolútna, od `~` alebo relatívna ku koreňu projektu; `null` alebo bez kľúča = bez org vrstvy) a vlastník ho zapíše do `org.yaml` (nástroj `org.yaml` nemení).
 - Slug z org vrstvy platí v projekte všade, kde sa žiada slug osoby (`owner`, `with`, `waiting_on`, `ask`, `actors`). Meno a aliasy z nej používa `wiki find` (hlavička výpisu to označí), `wiki agenda` a filtre osôb vo `wiki tasks` a `wiki questions`.
 - `wiki check`: chyba `org-conflict`, keď je ten istý slug v projekte aj v org vrstve s iným menom; upozornenie `org-duplicate`, keď meno alebo alias osoby z projektu patrí v org vrstve inému slugu; upozornenie `org`, keď sa org vrstva nedá prečítať, register v nej má chybu tvaru či hodnotu odrezanú mriežkou, `org.yaml` projekt neuvádza, alebo je v nej e-mail či telefón. Chyba v org vrstve commit projektu neblokuje a vypne len to, čoho sa týka: problém v `org.yaml` len zoznam projektov pre agendu, chyba registra ľudí nevypne systémy a naopak, chybná položka registra sa nepoužije, ostatné platia. Slug, ktorý projekt nepozná, je chyba `unknown-slug`, ak ho nepozná ani prečítaný register ľudí org vrstvy; keď sa ten register nedal použiť celý (chýba, nedá sa prečítať, nie je to YAML) alebo má položka slugu chybu, je to len upozornenie `org-unknown-slug`. Hodnota, ktorá nemá tvar slugu (`Jana Typo`), je chyba `unknown-slug` vždy, aj keď sa org vrstva nedala použiť.
-- Pri commite: hook `pre-commit` spúšťa `wiki check --staged --quiet`, ktorý vypíše len chyby a commit pri nich zastaví. Keď má org vrstva problém (upozornenie `org` alebo `org-unknown-slug`), vypíše navyše jeden riadok `pozor: org vrstva …`: koľko slugov ostalo neoverených a prečo sa org vrstva nepoužila; commit to neblokuje, podrobnosti vypíše `wiki check`.
+- Pri commite: hook `pre-commit` spúšťa `wiki check --staged --quiet`, ktorý vypíše len chyby a commit pri nich zastaví. Keď má org vrstva problém (upozornenie `org` alebo `org-unknown-slug`), vypíše navyše jeden riadok `pozor: org vrstva …`: koľko slugov ostalo neoverených a prečo sa org vrstva nepoužila; commit to neblokuje, podrobnosti vypíše `wiki check`. Rovnako jedným riadkom oznámi, že commit mení alebo maže uložený zdroj (`immutable`).
 - Nástroj org vrstvu len číta: `wiki build` ju neprepisuje, nič do nej nepresúva, nemá generované prehľady ani hooky. Zápis a commit v nej robí agent alebo vlastník.
 
 ## Práca v projekte
@@ -71,25 +71,26 @@ Príkazy sa spúšťajú z koreňa projektu: `tools/wiki/wiki <príkaz>`. Odinak
 
 | Príkaz | Čo robí |
 |---|---|
-| `build` | upraví registre do kanonického tvaru, presunie uzavreté položky do archívu, vygeneruje `brief.md`, `catalog.md` a `views/` |
-| `check` | overí registre, odkazy, tvar stránok, citlivé údaje a generované súbory; nič nemení; pri chybe kód 1; `-q` vypíše len chyby; `--changed` nálezy viazané na stránku len pre zmenené súbory; `--staged` navyše prehľadá na e-maily a telefóny aj verziu pripravenú na commit (index), nielen súbory na disku, a posúdi, koľko existujúcich stránok commit mení (používa ho hook `pre-commit`); `--update-baseline` zapíše dnešné nálezy ako známe a ďalšie behy ich skryjú |
-| `find <pojem>` | hľadá vo wiki s aliasmi a skloňovanými tvarmi; diakritika ani veľké písmená nerozhodujú; výraz z viacerých slov nájde súbory, v ktorých sú všetky (celé meno, alias či pojem sa hľadá ako celok); `--all` aj archív, `views/` a generované súbory; `--files` len súbory s počtom výskytov; `--limit N` riadkov na súbor (predvolene 5) |
-| `tasks`, `questions` | výpisy z registrov; `--open`, `--all` (aj archív), `--id A1 A2` alebo `--id A1,A2`, `-v` podrobne; register, ktorý chýba alebo sa nedá načítať (bez práva čítania, nie je UTF-8, rozbitý YAML, nie je zoznam), je chyba s kódom 2, nie prázdny výpis |
+| `build` | upraví registre do kanonického tvaru, presunie uzavreté položky do archívu, vygeneruje `brief.md`, `catalog.md` a `views/`; keď živý register chýba alebo má chybu, nezapíše nič a skončí kódom 2 (chýbajúci obnov z gitu, naozaj prázdny založ s obsahom `[]`); rovnako odmietne, keď na disku chýba archív, ktorý je v poslednom commite |
+| `check` | overí registre, odkazy, tvar stránok, citlivé údaje a generované súbory; nič nemení; pri chybe kód 1; `-q` vypíše len chyby (a po jednom riadku o org vrstve a zmenených zdrojoch); `--changed` nálezy viazané na stránku len pre zmenené súbory; `--staged` navyše prehľadá na e-maily a telefóny aj verziu pripravenú na commit (index), nielen súbory na disku, posúdi, koľko existujúcich stránok commit mení, a upozorní na zmenu uloženého zdroja (používa ho hook `pre-commit`); `--update-baseline` zapíše dnešné nálezy ako známe a ďalšie behy ich skryjú, okrem `generated-stale`, `not-canonical`, `staged`, `unreadable` a `unscanned` |
+| `find <pojem>` | hľadá vo wiki s aliasmi a skloňovanými tvarmi; diakritika ani veľké písmená nerozhodujú; výraz z viacerých slov nájde súbory, v ktorých sú všetky (celé meno, alias či pojem sa hľadá ako celok); číslo na konci slova sa hľadá celé (`P1` nenájde `P10`); `--all` aj archív, `views/` a generované súbory; `--files` len súbory s počtom výskytov; `--limit N` riadkov na súbor (predvolene 5) |
+| `tasks`, `questions` | výpisy z registrov; `--open`, `--all` (aj archív), `--id A1 A2` alebo `--id A1,A2`, `-v` podrobne; register, ktorý chýba alebo sa nedá načítať (bez práva čítania, nie je UTF-8, rozbitý YAML, nie je zoznam), je chyba s kódom 2, nie prázdny výpis; keď sa načíta, ale má chyby, povie to riadok pod výpisom |
 | | `tasks`: `--owner`, `--person` (vlastník, spolupracovník alebo ten, na koho sa čaká), `--waiting-on`, `--gate`, `--status`, `--priority 1-3`, `--overdue` (otvorené po termíne) |
-| | `questions`: `--ask` (kto vie odpovedať), `--owner` (kto odpoveď zháňa), `--blocks <brána alebo ID>` |
-| | filtre osôb (`--owner`, `--person`, `--waiting-on`, `--ask`) berú slug, meno alebo alias, aj z org vrstvy; nejednoznačné meno je chyba so zoznamom slugov |
-| `id Q`, `id D`, `id <prefix>` | ďalšie voľné ID otázky, rozhodnutia alebo úlohy s daným prefixom (`wiki id P` → `P10`) |
+| | `questions`: `--ask` (kto vie odpovedať), `--owner` (kto odpoveď zháňa), `--blocks <brána alebo ID>`, `--status` |
+| | uzavreté položky presúva `build` do archívu, preto `--status done` či `--status answered` potrebuje aj `--all` |
+| | filtre osôb (`--owner`, `--person`, `--waiting-on`, `--ask`) berú slug, meno alebo alias, aj z org vrstvy; nejednoznačné meno je chyba so zoznamom slugov; neznáma osoba, brána či `--blocks` a prázdna hodnota je chyba s kódom 2 a návrhom podobných |
+| `id Q`, `id D`, `id <prefix>` | ďalšie voľné ID otázky, rozhodnutia alebo úlohy s daným prefixom (`wiki id P` → `P10`); na veľkosti písmen existujúceho prefixu nezáleží; keď na disku chýba archív úloh či otázok, ktorý je v poslednom commite, skončí kódom 2, aby nedal použité ID druhýkrát |
 | `recent` | posledné zmeny z gitu; `-n N` počet (predvolene 15), `--work` aj commity `work:` |
-| `drift` | témy, ktorých kód sa od overenia zmenil |
+| `drift` | témy, ktorých kód sa od overenia zmenil (`DRIFT`, kód 1) alebo sa overiť nedajú, aj pre chybnú hlavičku (`NEOVERENÉ`, kód 2) |
 | `schema <názov>` | polia registra alebo hlavičky stránky |
 | `agenda <slug>` | čo človek dlží (úlohy, kde je `owner`, otázky, kde je v `ask`), čo naňho čaká (`waiting_on`), s čím spolupracuje (`with`), čo zháňa (otázky, kde je `owner`) a o čom rozhoduje (`Rozhoduje`: navrhnuté rozhodnutia, kde je `decided_by`, bez neho `proposed_by`), naprieč projektmi z `org.yaml`; slug, meno alebo alias; `-v` aj poznámky; `--org <cesta>` odkiaľkoľvek; bez org vrstvy (alebo keď sa nedá prečítať) len aktuálny projekt, projekt chýbajúci v `org.yaml` prečíta tiež; projekt, ktorý sa nedá prečítať (aj register úloh či otázok, ktorý sa nedá načítať), vypíše ako `nedostupné` a pokračuje; register, ktorý sa načítal, ale má chyby, len poznamená; nič nezapisuje |
 | `init-org <cesta>` | založí org vrstvu (pozri vyššie) |
 | `invariants` | otázky invariantov pre čistého agenta; `--grade <odpovede.yaml>` ich vyhodnotí (kmeň platí od začiatku slova) a zapíše `wiki/checks/last-audit.yaml` s commitom tohto aj predošlého auditu (`previous_commit`) |
-| `guard-repo <klon>` | stav stráže v klone repa tímu (kód 1, keď hook chýba, je iný alebo nie je spustiteľný); `--install` nasadí hooky: odkazy na súkromný priestor, autor, AI atribúcia; `--force` prepíše aj cudzie hooky |
-| `hooks` | znova nasadí hooky wiki (`commit-msg`, `pre-commit`); `--force` prepíše aj cudzie |
+| `guard-repo <klon>` | stav stráže v klone repa tímu (kód 1, keď hook chýba, je iný alebo nie je spustiteľný); `<klon>` musí byť koreň vlastného git repozitára; `--install` nasadí hooky `pre-commit`, `commit-msg` a `pre-push`: odkazy na súkromný priestor (v obsahu, názvoch súborov a správach), autor, AI atribúcia; `--force` prepíše aj cudzie hooky; hook, ktorý nie je preukázateľne z kitu, odloží ako `<hook>.orig` |
+| `hooks` | znova nasadí hooky wiki (`commit-msg`, `pre-commit`); projekt musí byť koreň vlastného git repozitára; lokálne upravený hook odloží ako `<hook>.orig`; `--force` prepíše aj cudzie, s rovnakou zálohou |
 | `init <cesta>` | založí projekt (pozri *Nový projekt*); `--name`, `--repo`, `--email`, `--kit`, `--no-commit`, `--adopt` |
 | `version` | verzia nástroja |
-| `upgrade` | prenesie do projektu novú verziu nástroja, `SCHEMA.md`, vzory stránok a skilly; po skopírovaní nástroja dokončí zvyšok už nová verzia; skill, ktorý sa líšil od kitu, prepíše a pôvodný súbor odloží vedľa ako `SKILL.md.orig`; `--kit <cesta>` vezme verziu z iného kitu a zapíše ho ako `kit:` do `wiki/wiki.yaml`; nižšiu verziu nástroja odmietne (kód 1), kým nedostane `--allow-downgrade` |
+| `upgrade` | prenesie do projektu novú verziu nástroja, `SCHEMA.md`, vzory stránok a skilly; po skopírovaní nástroja dokončí zvyšok už nová verzia; skill, ktorý sa líšil od kitu, prepíše a pôvodný súbor odloží vedľa ako `SKILL.md.orig`, upravený hook wiki ako `<hook>.orig`; cez odkaz (symlink) mimo projektu nezapisuje; `--kit <cesta>` vezme verziu z iného kitu a zapíše ho ako `kit:` do `wiki/wiki.yaml`; nižšiu verziu nástroja odmietne (kód 1), kým nedostane `--allow-downgrade` |
 
 ## Zmena kitu
 1. Uprav `tool/`, `SCHEMA.md`, `template/` alebo `skills/`.
@@ -99,7 +100,7 @@ Príkazy sa spúšťajú z koreňa projektu: `tools/wiki/wiki <príkaz>`. Odinak
 Polia registrov a hlavičiek sú definované raz, v `tool/wikitool/schema.py`. Z toho istého miesta ich berie validácia, zápis aj `wiki schema`.
 
 ## Upgrade projektu
-V každom projekte spusti `tools/wiki/wiki upgrade`, potom `build` a `check`. Nástroj berie novú verziu z kitu zapísaného ako `kit:` vo `wiki/wiki.yaml`, alebo z `--kit <cesta>`.
+V každom projekte spusti `tools/wiki/wiki upgrade`, potom `build` a `check`. Keď sa zmenila verzia stráže, nasaď ju znova v každom klone repa tímu (`tools/wiki/wiki guard-repo <klon> --install`). Nástroj berie novú verziu z kitu zapísaného ako `kit:` vo `wiki/wiki.yaml`, alebo z `--kit <cesta>`.
 
 `kit:` vo `wiki/wiki.yaml` a kópia nástroja v `tools/wiki/` sú spúšťaný kód: `upgrade` z kitu kopíruje a spúšťa Python, hooky volajú `tools/wiki/wiki`. Nasmeruj ich len na kit, ktorému veríš, a zmenu `kit:` v cudzom commite posúď ako zmenu kódu.
 
@@ -110,6 +111,57 @@ Odmietnutie nižšej verzie robí nástroj projektu, preto platí až od nástro
 Upgrade z 0.1.6 na 0.1.7 prenesie aj nové skilly `wiki-agenda` a `wiki-init` a kľúč `org:` do `wiki/wiki.yaml` nepridáva; projekt bez neho je projekt bez org vrstvy.
 
 `wiki check` upozorní (`skills`, nie chyba), keď skill z kitu v `.claude/skills/` chýba alebo sa od kitu líši. Kto skilly v projekte nechce, nastaví vo `wiki/wiki.yaml` `skills: false`; `upgrade` ich potom neprenesie a `check` mlčí.
+
+## Verzia 0.1.10
+Opravy z druhého auditu.
+
+**Po upgrade urob**
+1. V každom klone repa tímu znova nasaď stráž: `tools/wiki/wiki guard-repo <klon> --install`. `upgrade` hooky v klonoch nemení a `guard-repo <klon>` dovtedy hlási inú verziu.
+2. V projekte spusti `build`, potom `check`.
+3. Pozri `allowed_email_domains` vo `wiki/wiki.yaml`: starší `init --email` tam mohol pridať verejnú poštu (`gmail.com`), ktorá povolí každú jej adresu. Upgrade ju neodstráni.
+
+**Čo môže nanovo zastaviť commit alebo príkaz**
+- telefón bez popisu alebo v inom zápise (`0905123456`, `0905/123 456`, `00421 …`, tabuľka, vCard, tvrdé medzery),
+- e-mail či telefón v súboroch, ktoré sa doteraz nehľadali (pozri *Citlivé údaje*),
+- neznámy kľúč najvyššej úrovne vo `wiki/wiki.yaml`, doména v tvare `@x` alebo `*.x`, hodnota v `allow_sensitive`, ktorá nie je text (`+421905123456` bez úvodzoviek je v YAML číslo), `repo` nastavené na priečinok samotnej wiki (pod `tools/` smie byť, napríklad `tools/app`, len nie `tools` ani `tools/wiki`),
+- odkaz na kotvu bez `_`, ktorý v nadpise je: kotvy sú ako na GitHube (`## raz_dva` je `#raz_dva`); chyba ponúkne najbližšiu,
+- chýbajúci register, alebo archív, ktorý je v poslednom commite a na disku chýba: `build` skončí kódom 2 a nič nezapíše; pri archíve odmietne aj `id`,
+- `generated-stale`, `not-canonical`, `staged` a `unreadable`, ktoré doteraz skrýval baseline,
+- filter s preklepom alebo prázdnou hodnotou (`tasks --owner nikto`) skončí kódom 2 namiesto prázdneho výpisu; dôležité pre skripty.
+
+**Stráž v klonoch, verzia 4**
+- `pre-push` kontroluje aj obsah: pridané riadky, názvy pridaných súborov, správy commitov a anotovaných značiek. Berie len odchádzajúce commity; čo už je na tom istom vzdialenom repozitári (podľa posledného `fetch`), push nezastaví. Pri pushi na URL namiesto mena vzdialeného repozitára sa odpočíta len cieľová vetva. Keď git zlyhá alebo značka neukazuje na commit, push zastaví.
+- `pre-commit` kontroluje aj názvy pridaných súborov a obsah binárnych. Pri merge sa ráta len riadok, ktorý je nový oproti všetkým rodičom.
+- Diff v správe (`git commit -v`) sa neráta; v riadkoch s `#` sa hľadá len AI atribúcia. To platí aj pre hook wiki.
+- `guard-repo` prijme len koreň vlastného git repozitára (aj worktree). Hook, ktorý nie je preukázateľne nezmenený z kitu, pred výmenou odloží ako `<hook>.orig`; stráž verzie 3 a staršej sa overiť nedá, preto zálohu dostane vždy.
+
+**Citlivé údaje**
+- Pribudli prípony `.markdown`, `.vcf`, `.log`, `.xml`, `.tsv` a `.rtf`, na veľkosti písmen nezáleží. Číta sa aj UTF-16 a v `.eml` kódované hlavičky, telá a textové prílohy.
+- `unscanned`: jedno upozornenie s počtom a príponami za súbory, v ktorých sa hľadať nedá (PDF, docx, obrázky, odkaz na priečinok).
+- Adresa repa (`git@host:cesta`) ani názov obrázka (`logo@2x.png`) už nie sú e-mail.
+
+**Kontrola wiki**
+- `unknown-dir`: stránky mimo priečinkov wiki. `immutable` (len `--staged`): commit mení alebo maže uložený zdroj. Obe sú upozornenia.
+- Baseline nikdy neskryje `generated-stale`, `not-canonical`, `staged`, `unreadable` a `unscanned`; `--update-baseline` povie, koľko nálezov nezapísal.
+- Kotvou je aj nadpis podčiarknutý `===` či `---` a `<a id="…">`. Odkazy v kóde a v HTML komentári sa nekontrolujú.
+- `check --staged` a `--changed` fungujú aj v projekte, ktorý je podpriečinkom väčšieho repa.
+
+**Registre a príkazy**
+- `tasks` a `questions` nad registrom s chybami to napíšu pod výpis; pri uzavretom stave bez `--all` poradia `--all`.
+- `find P1` nenájde `P10`; presné meno má prednosť pred skloňovaným tvarom; `id p` pokračuje v rade `P`.
+- `drift` hlási tému s chybnou hlavičkou ako `NEOVERENÉ` (kód 2).
+- Chyba systému je jedna veta s kódom 2; hodnota, ktorá nesedí so značkou YAML, je chyba registra, nie traceback.
+
+**`init`, `upgrade` a `hooks`**
+- `init` v neprázdnom priečinku commitne len súbory, ktoré zapísal, a do existujúceho `.gitignore` doplní riadky zo šablóny.
+- `init`, `upgrade` ani inštalácia skillov nezapisujú cez odkaz (symlink) na priečinok mimo projektu: odmietnu alebo preskočia a povedia ktorý.
+- `hooks` a `upgrade` lokálne upravený hook wiki odložia ako `<hook>.orig`.
+- `init --email` nepridá doménu verejnej pošty medzi povolené; adresa sama povolená je.
+- Relatívny `kit:` sa číta od koreňa projektu, nie od aktuálneho priečinka; cesta smie začínať `~`.
+
+**Výkon** (200 živých a 1000 archivovaných úloh, Python 3.9): `tasks --open` je kratší asi o 85 %, `check` a `build` asi o 60 %. Príkazy čítajú archív, až keď ho potrebujú.
+
+**CI** púšťa aj `ruff` v pevnej verzii; akcie sú pripnuté na SHA.
 
 ## Verzia 0.1.9
 Opravy z auditu pred zverejnením kitu. Po upgrade spusti `build` a `check`; súbor, ktorý doteraz prešiel, môže teraz hlásiť chybu (prvé dva body).
@@ -138,6 +190,10 @@ Niektoré prostredia agentov nevedia prečítať globálnu konfiguráciu gitu. �
 
 ## Čo v0.1 nemá
 - kontrolu mien proti zoznamu z korpusu,
+- pevnú linku bez popisu: `02/1234 5678` v texte nenájde, `Tel: 02/1234 5678` a `+421 2 1234 5678` áno; naopak samostatné 10-miestne číslo, ktoré začína `09` (napríklad číslo objednávky), berie ako telefón a treba ho povoliť v `allow_sensitive`,
+- hľadanie e-mailov a telefónov v PDF, dokumentoch Office a obrázkoch (len ich spočíta v upozornení `unscanned`), v `outbox/` a v `CLAUDE.md`,
+- predvolené vzory stráže pre všetko z `raw/` a `outbox/`: obrázky a iné súbory mimo bežných dokumentov (`md`, `txt`, `eml`, `pdf`, `docx`, …) v repe tímu nechytia, lebo repo môže mať vlastné `raw/`; `json`, `html` a `csv` len s dátumom na začiatku názvu (`raw/2026-01-01-export.json`); ostatné dokumenty v koreňovom `raw/` repa naopak zastavia; oboje sa mení v `guard.block`, ktorý predvolené vzory nahradí celé,
+- kontrolu odkazov so značkou (`[text][značka]`): overujú sa len odkazy `[text](cesta)`,
 - presun ľudí a systémov z projektov do org vrstvy (robí ho agent ručne), generovaný prehľad v org vrstve a hooky pre ňu,
 - slug systému v poliach úloh a otázok: `owner`, `with`, `waiting_on`, `ask` berú len ľudí (z projektu aj z org vrstvy),
 - kontrolu tvaru stránok v `policies/` org vrstvy (kontrolujú sa v nich len e-maily a telefóny),

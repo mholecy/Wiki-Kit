@@ -471,7 +471,7 @@ class ReadmeR2Test(unittest.TestCase):
 
     def test_org_section_mentions_person_filters(self):
         readme = read(os.path.join(KIT, "README.md"))
-        line = [l for l in readme.split("\n") if l.startswith("- Slug z org vrstvy platí")][0]
+        line = [row for row in readme.split("\n") if row.startswith("- Slug z org vrstvy platí")][0]
         self.assertIn("`wiki tasks`", line)
         self.assertIn("`wiki questions`", line)
 

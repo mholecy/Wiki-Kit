@@ -117,3 +117,23 @@ Audit pred zverejnením kitu (testy, koncept, chyby a výkon, pripravenosť repa
 - **Zápis súborov je atómový** (dočasný súbor a `os.replace`); pri archivácii sa najprv zapíše cieľ, aby prerušenie položku zdvojilo, nie stratilo.
 - **Bez nových závislostí.** PyYAML ostáva pribalený (`tool/vendor`), Python 3.9 ostáva minimum; CI beží na Linuxe a macOS s 3.9 a 3.12.
 - **Testy** sú rozdelené podľa oblastí so spoločným `support.py`; staršie kity (0.1.5–0.1.7) sú fixtures namiesto `git archive`, takže testy nezávisia od histórie repa. Kontraktové testy overujú, že dokumentované príkazy, prepínače a kódy nálezov existujú.
+
+## Verzia 0.1.10
+Druhý audit: kde kontrola mlčala, hoci niečo neoverila, a kde pokazila cudziu prácu. Rozhodnutia:
+- **Stráž kontroluje obsah aj pri pushi.** `pre-push` doteraz videl len autora a správy, takže commit z klonu bez hooku či po `rebase` obsah nikto neoveril. Verzia 4 číta pridané riadky, názvy súborov a značky odchádzajúcich commitov. Commity, ktoré na tom istom vzdialenom repozitári už sú, neráta: kolegu za cudzí obsah zastaviť nemá. Pri neúplnom výstupe gitu push zastaví, lebo „bez nálezu“ smie povedať len po prečítaní všetkého. `upgrade` hooky v klonoch ani teraz nemení (o klonoch nevie); nasadí ich `guard-repo <klon> --install`.
+- **Merge:** ráta sa len riadok nový oproti všetkým rodičom. Inak by merge zastavil za obsah, ktorý v repe už je, a ľudia by stráž obchádzali.
+- **Hooky len do vlastného repa.** `git rev-parse` v podpriečinku nájde repo nad ním a stráž by strážila niečo iné. Preto `guard-repo` a `hooks` chcú koreň repozitára a neradia `--force`.
+- **Pred výmenou hooku záloha `.orig`,** keď sa nedá dokázať, že je nezmenený z kitu. Stráž má na to v hlavičke súčet, vlastné hooky sa porovnávajú so známymi textami. Stráž do verzie 3 súčet nemá, preto zálohu dostane vždy: zbytočný súbor je lacnejší než stratená úprava.
+- **Telefón sa hľadá v tvaroch, ktoré ľudia píšu,** aj bez popisu, keď ide o slovenský mobil alebo medzinárodné číslo. Pevnú linku bez popisu od sumy, dátumu či čísla dokladu spoľahlivo odlíšiť nejde, preto sa nehľadá. Samostatné 10-miestne číslo od `09` sa za telefón berie: falošný nález sa povolí, únik sa nevráti.
+- **Čo sa prehľadať nedá, sa povie.** `unscanned` je jedno súhrnné upozornenie, nie nález na súbor ani chyba: PDF v `raw/` je bežné a commit nesmie blokovať, ale nula nálezov nemá vyzerať ako overené. `outbox/` a `CLAUDE.md` ostávajú mimo rozsahu.
+- **Baseline skrýva len to, s čím sa dá žiť.** Zastarané prehľady a nekanonický register opraví `wiki build`; `staged`, `unreadable` a `unscanned` hovoria, že kontrola niečo nevidela. Do baseline sa preto nezapíšu a staré kľúče v ňom sa ignorujú.
+- **Chýbajúci register nie je prázdny.** `build` by ho založil prázdny a stratu zakryl. Preto odmietne všetko zapísať a poradí obnovu z gitu; archív, ktorý chýba oproti poslednému commitu, odmietne rovnako (nový len s dnešnými položkami by stratu zakryl) a `id` tiež, lebo by dal použité ID druhýkrát. V `check` je to upozornenie. Obsah generovaných súborov od gitu nezávisí, posledný commit rozhodne len o tom, či `build` zapisuje.
+- **Preklep je chyba, nie ticho.** Neznámy kľúč vo `wiki.yaml` nástroj potichu ignoroval, takže nastavenie neplatilo (`scan_rav: false`), filter s neznámym slugom vypísal „0 úloh“. Prvé je chyba `config`, druhé končí kódom 2 s návrhom. Keď sa register ľudí nedá prečítať, nástroj netvrdí, že osoba neexistuje.
+- **`immutable` a `unknown-dir` sú upozornenia.** Uložený zdroj sa smie zmeniť, keď treba vynechať citlivý údaj; hook na to upozorní jedným riadkom. Stránka mimo známych priečinkov môže byť zo starej wiki, len ju `catalog.md` neuvedie.
+- **Kotvy ako na GitHube** vrátane `_`, nadpisov podčiarknutých `===` a `<a id>`. Vlastné pravidlo prijalo odkazy, ktoré na GitHube nefungovali.
+- **`init` commituje len to, čo zapísal,** a cez symlink mimo projektu nezapisuje ani `init`, ani `upgrade`. `git add -A` v neprázdnom priečinku bral do prvého commitu cudzie súbory.
+- **Verejná pošta sa medzi povolené domény nepridá.** `gmail.com` by povolil adresu ktoréhokoľvek klienta; adresu autora pozná `check` z `commit_email`. Existujúci `wiki.yaml` sa nemení, je to nastavenie projektu.
+- **Archív sa číta, až keď ho príkaz potrebuje,** a text registra sa skenuje raz. Archív len rastie a bežný výpis ho nepotrebuje. `check`, `build` a `id` ho čítajú vždy, takže jeho chyba sa nestratí. Nálezy sa nemenia, overujú to náhodné texty v teste.
+- **CI** púšťa `ruff` v pevnej verzii a akcie sú pripnuté na SHA, aby výsledok nezmenila cudzia nová verzia.
+
+Známe obmedzenia sú v `README.md` (*Čo v0.1 nemá*).

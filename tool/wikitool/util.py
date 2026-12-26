@@ -19,7 +19,7 @@ class Refused(WikiError):
 def version_key(text):
     """`0.1.10` → (0, 1, 10) na porovnanie; neznáma verzia (`?`, prázdna) → None."""
     parts = (text or "").strip().split(".")
-    if not all(part.isdigit() for part in parts):
+    if not all(part.isdecimal() for part in parts):
         return None
     return tuple(int(part) for part in parts)
 
@@ -100,9 +100,9 @@ def words(text):
 
 
 def natural_key(value):
-    """Poradie, v ktorom je Q-9 pred Q-10 a A3 pred B1."""
+    """Poradie, v ktorom je Q-9 pred Q-10 a A3 pred B1. Horný index (`²`) je `isdigit`, ale `int` ho neprečíta."""
     parts = re.split(r"(\d+)", str(value))
-    return [(1, int(p), "") if p.isdigit() else (0, 0, p.lower()) for p in parts if p != ""]
+    return [(1, int(p), "") if p.isdecimal() else (0, 0, p.lower()) for p in parts if p != ""]
 
 
 # Príkazy, ktoré nič nemenia a ktorých výsledok nezávisí od globálnej konfigurácie.
@@ -120,10 +120,11 @@ def git(args, cwd, check=True):
 
     Keď git padne na nečitateľnej globálnej konfigurácii (sandbox), čítanie sa
     zopakuje bez nej. Commit sa takto nikdy nerobí: stratil by e-mail autora.
+    Výstup sa číta ako UTF-8 bez ohľadu na locale; bajt, ktorý ním nie je, nahradí znak `\ufffd`.
     """
     def run(env):
         return subprocess.run(["git"] + list(args), cwd=cwd, env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, universal_newlines=True)
+                              stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
 
     try:
         res = run(None)

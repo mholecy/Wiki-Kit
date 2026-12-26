@@ -1,4 +1,5 @@
 """Projektová konfigurácia `wiki/wiki.yaml` a hľadanie koreňa projektu."""
+import difflib
 import os
 import re
 import warnings
@@ -17,6 +18,9 @@ DEFAULT_LIMITS = {
     "max_files_per_commit": 6,
 }
 GATE_STATUS = ("open", "closed")
+KEYS = ("project", "kit", "kit_version", "repo", "commit_email", "skills", "org", "gates", "allowed_email_domains",
+        "allow_sensitive", "scan_raw", "limits", "guard")
+RESERVED = ("wiki", "raw", "outbox", "tools")       # priečinky projektu, ktoré nemôžu byť repom tímu
 
 
 def _text(value):
@@ -40,6 +44,26 @@ def repo_problem(repo):
     if not isinstance(repo, str) or not repo.strip() or any(c in repo for c in "\\\n\r") or os.path.isabs(repo) \
             or ".." in repo.split("/") or os.path.normpath(repo) == ".":
         return "`repo` musí byť priečinok vnútri projektu (bez `..`, nie absolútna cesta), alebo null"
+    parts = os.path.normpath(repo).replace(os.sep, "/").lower().split("/")
+    if parts[0] in RESERVED and (parts[0] != "tools" or parts[1:2] in ([], ["wiki"])):
+        return ("`repo: %s` je priečinok samotnej wiki; repo tímu patrí do vlastného priečinka (nie %s)"
+                % (repo, ", ".join("`%s/`" % name for name in RESERVED)))
+    return None
+
+
+def _path(root, value):
+    """Cesta z wiki.yaml: absolútna, od `~`, alebo relatívna ku koreňu projektu (nie k aktuálnemu priečinku)."""
+    return os.path.normpath(os.path.join(root, os.path.expanduser(value))) if value else None
+
+
+def domain_problem(value):
+    """Prečo položka `allowed_email_domains` nikdy nič nepovolí (veta), alebo None."""
+    text = value.strip()
+    bare = text.lstrip("*@.")
+    if "@" in bare or not bare:
+        return "`allowed_email_domains`: `%s` nie je doména; celú adresu daj do `allow_sensitive`" % value
+    if bare != value:
+        return "`allowed_email_domains`: namiesto `%s` napíš `%s` (subdomény platia tiež)" % (value, bare)
     return None
 
 
@@ -86,7 +110,7 @@ class Config(object):
         self.project = _text(data.get("project")) or os.path.basename(root)
         repo = _text(data.get("repo"))
         self.repo = clean_repo(repo) if repo and not repo_problem(repo) else None
-        self.kit = _text(data.get("kit"))
+        self.kit = _path(root, _text(data.get("kit")))
         self.gates = []
         for gate in _list(data.get("gates")):
             if isinstance(gate, dict) and _text(gate.get("id")) and _text(gate.get("title")):
@@ -107,8 +131,7 @@ class Config(object):
         self.commit_email = _text(data.get("commit_email"))
         self.skills = data.get("skills", True) is not False     # skilly z kitu v .claude/skills/
         org = _text(data.get("org")) if isinstance(data.get("org"), str) else None
-        # org vrstva: absolútna cesta, alebo relatívna ku koreňu projektu; None = bez org vrstvy
-        self.org = os.path.normpath(os.path.join(root, os.path.expanduser(org))) if org else None
+        self.org = _path(root, org)     # None = bez org vrstvy
 
     @property
     def gate_ids(self):
@@ -117,6 +140,10 @@ class Config(object):
     def problems(self):
         """Chyby v samotnom wiki.yaml (zoznam viet)."""
         out = []
+        for key in self.data:
+            if key not in KEYS:         # preklep by nastavenie potichu vypol
+                close = difflib.get_close_matches(str(key), KEYS, 1)
+                out.append("neznámy kľúč `%s`%s" % (key, "; mal si na mysli `%s`?" % close[0] if close else ""))
         if not isinstance(self.data.get("project"), str):
             out.append("chýba `project`")
         seen = set()
@@ -143,6 +170,14 @@ class Config(object):
         for key in ("allowed_email_domains", "allow_sensitive"):
             if self.data.get(key) is not None and not isinstance(self.data.get(key), list):
                 out.append("`%s` musí byť zoznam" % key)
+            for value in _list(self.data.get(key)):
+                if not isinstance(value, str) or not value.strip():
+                    out.append("`%s`: `%s` nie je text; daj hodnotu do úvodzoviek (YAML by číslo či dátum zmenil)"
+                               % (key, value))
+                elif key == "allowed_email_domains" and domain_problem(value):
+                    out.append(domain_problem(value))
+        if self.data.get("commit_email") is not None and not isinstance(self.data["commit_email"], str):
+            out.append("`commit_email` musí byť text (e-mail autora commitov) alebo null")
         if "skills" in self.data and not isinstance(self.data.get("skills"), bool):
             out.append("`skills` musí byť true alebo false")
         if self.data.get("org") is not None and not (isinstance(self.data.get("org"), str)
@@ -154,7 +189,7 @@ class Config(object):
         repo = self.data.get("repo")
         if repo is not None and str(repo).strip() and (isinstance(repo, (bool, list, dict))
                                                        or repo_problem(str(repo).strip())):
-            out.append(repo_problem(None))
+            out.append(repo_problem(repo.strip() if isinstance(repo, str) else None) or repo_problem(None))
         return out
 
 

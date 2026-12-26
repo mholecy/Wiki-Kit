@@ -18,13 +18,18 @@ python3 tool/tests/test_upgrade.py
 - Testy upgradu zo starých verzií berú kit 0.1.5, 0.1.6 a 0.1.7 z `tool/tests/fixtures/kit-*.tar.gz`. Ako vznikli a čo sa z nich vyčistilo (prezývka v docstringu, `tool/tests`), opisuje `tool/tests/fixtures/README.md`. Pred commitom nového tarballu prejdi jeho obsah (`tar -xzOf … | grep -a -i -E …`) so svojím zoznamom zakázaných slov a aktualizuj kontrolné súčty v tom README.
 - `test_contract.py` stráži zmluvu dokumentácie s kódom: každé `wiki <príkaz> --prepínač` v `SCHEMA.md`, `README.md`, `CONTRIBUTING.md`, `template/CLAUDE.md` a skilloch existuje v `cli.parser()` a každý kód nálezu, ktorý menuje skill `wiki-check`, hlási `check.py`.
 - Voliteľne: súbor `tool/tests/.forbidden-words` (jedno slovo na riadok, `#` je komentár, je v `.gitignore`) so slovami, ktoré nesmú uniknúť do skillov kitu ani do starých kitov vo `fixtures/`, napríklad mená firiem a ľudí. Bez neho test kontroluje len absolútne cesty.
-- Štýl: `ruff check .` (nastavenie v `pyproject.toml`, `tool/vendor/` je vynechaný).
+- Štýl: `ruff check .` (nastavenie v `pyproject.toml`, `tool/vendor/` je vynechaný). CI ho púšťa v pevnej verzii (`ruff==…` v `ci.yml`); akcie sú tam pripnuté na SHA s verziou v komentári.
 
 ## Postup zmeny
 1. **Najprv červený test.** Chyba alebo nové správanie dostane test, ktorý bez opravy padá. Commituje sa samostatne:
    `kit: test: <čo test overuje> (červený, <odkiaľ požiadavka>)`.
 2. **Potom oprava**, ktorá ho zazelená: `kit: <čo sa zmenilo> (<odkiaľ požiadavka>)`.
 3. Hlášky pre používateľa sú po slovensky, v tóne existujúcich hlášok. Zmena textu, ktorý testy citujú, patrí do toho istého commitu ako úprava testu.
+
+## Zmena hookov (`tool/wikitool/hooks.py`)
+- Kto zmení `OWN_HOOKS` (hooky wiki), pridá doterajší text do `OLD_OWN_HOOKS`. Podľa neho `upgrade` spozná nezmenený hook zo staršieho kitu; bez toho by ho v každom projekte odložil ako `<hook>.orig`.
+- Kto zmení skripty stráže (`guard_scripts`), zvýši `GUARD_VERSION`, dopíše k nemu, čo sa zmenilo, a do sekcie verzie napíše, že stráž treba v klonoch nasadiť znova.
+- Skripty sú pre POSIX `sh` (aj `dash`) a nástroje BSD aj GNU.
 
 ## Rozpočet úvodného čítania (L0)
 Agent v projekte číta na začiatku `wiki/SCHEMA.md`, `CLAUDE.md` a `brief.md`, spolu najviac 2 100 slov. Preto `KitTest` stráži:

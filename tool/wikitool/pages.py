@@ -1,13 +1,16 @@
 """Markdown stránky wiki: hlavička, nadpisy, kotvy, odkazy."""
+import bisect
+import difflib
 import os
 import re
+import unicodedata
 from urllib.parse import unquote
 
 import yaml
 
 from . import schema
 from .records import cut_by_hash, strict_load, validate_fields
-from .util import read, unreadable_reason, words
+from .util import WikiError, read, unreadable_reason, words
 
 GENERATED = ("wiki/brief.md", "wiki/catalog.md", "wiki/views/tracker.md", "wiki/views/open-questions.md")
 SKIP_DIRS = ("templates", "archive", "views")     # stránky, ktorých tvar sa nekontroluje
@@ -18,7 +21,21 @@ HISTORY_HEADINGS = ("história", "historia", "history")
 
 _CLOSER = re.compile(r"^---[ \t]*$")              # koniec hlavičky: len pomlčky, nie `----` ani `---foo`
 _FENCE = re.compile(r"^(`{3,}|~{3,})(.*)$")
-_HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_HASHES = re.compile(r"(#{1,6})\s")
+_UNDERLINE = re.compile(r" {0,3}(?:=+|-+)[ \t]*$")            # nadpis podčiarknutý pod odsekom (setext)
+_RULE = re.compile(r"(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_TABLE_RULE = re.compile(r"[ \t:-]*\|[ \t:|-]*$")
+_MARKER = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?:\s|$)")
+_ITEM = re.compile(r"\s*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)+(?=[`~]{3})")      # blok kódu hneď za odrážkou: `- ```sh`
+_QUOTE = re.compile(r"(?: {0,3}> ?)+")
+_TICKS = re.compile(r"`+")
+_UNDERSCORES = re.compile(r"_+")
+_NOT_BREAK = re.compile(r"[^\n]")
+_NOT_ANCHOR = re.compile(r"[^\w\- ]")
+_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>")
+_HEADING_LINK = re.compile(r"(!?)\[([^\[\]]*)\]\((?:[^()]|\([^()]*\))*\)")
+_A_TAG = re.compile(r"<a\s([^<>]*)>", re.I)
+_A_NAME = re.compile(r"(?<![\w-])(?:id|name)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>]+))", re.I)
 # Cieľ odkazu podľa CommonMark: `<…>` (smie mať medzery a zátvorky, `<` a `>` len s `\`), alebo bez medzier,
 # nezačína `<` a zátvorky má v pároch (`x_(y).md`, najviac dve úrovne); za ním voliteľný titulok v úvodzovkách,
 # apostrofoch alebo zátvorkách (oddeľovač smie byť v titulku s `\`). Text odkazu bez `[`, cieľ aj titulok
@@ -30,17 +47,88 @@ _LINK = re.compile(
     r"(?:\s+(?:\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|\((?:[^()\\\n]|\\.)*\)))?\s*\)")
 _SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)
 _ESCAPED = re.compile(r"\\([!-/:-@\[-`{-~])")
-_INLINE_CODE = re.compile(r"`[^`\n]*`")
-_WIKILINK = re.compile(r"\[\[[^\]\n]*\]\]")
+_WIKILINK = re.compile(r"\[\[[^\[\]\n]*\]\]")
+
+
+def nfc(text):
+    return unicodedata.normalize("NFC", text)
+
+
+def _escaped(text, pos):
+    """Stojí pred znakom na `pos` nepárny počet spätných lomiek?"""
+    start = pos
+    while start and text[start - 1] == "\\":
+        start -= 1
+    return (pos - start) % 2 == 1
+
+
+def _code_spans(text, start=0, end=None):
+    """[(od, do)] kódu v riadku textu: beh spätných apostrofov uzavrie najbližší rovnako dlhý beh (CommonMark)."""
+    runs = [m.span() for m in _TICKS.finditer(text, start, len(text) if end is None else end)]
+    by_length = {}
+    for pos, (first, last) in enumerate(runs):
+        by_length.setdefault(last - first, []).append(pos)
+    out, pos = [], 0
+    while pos < len(runs):
+        first, last = runs[pos]
+        first += _escaped(text, first)          # `\`` je obyčajný znak
+        same = by_length.get(last - first, [])
+        after = bisect.bisect_right(same, pos)
+        if after < len(same):
+            pos = same[after]
+            out.append((first, runs[pos][1]))
+        pos += 1
+    return out
+
+
+def _blank(text):
+    return _NOT_BREAK.sub(" ", text)
+
+
+def _no_emphasis(text):
+    """Text bez podčiarkovníkov, ktoré robia zvýraznenie (`_slovo_`, `__slovo__`); vnútri slova a nespárované ostanú."""
+    opened, drop = {}, []
+    for match in _UNDERSCORES.finditer(text):
+        start, end = match.span()
+        before, after = text[start - 1:start] or " ", text[end:end + 1] or " "
+        if before == "\\" or (before.isalnum() and after.isalnum()):
+            continue
+        if opened.get(end - start) and not before.isspace() and not after.isalnum():
+            drop.extend([opened[end - start].pop(), (start, end)])
+        elif not after.isspace() and not before.isalnum():
+            opened.setdefault(end - start, []).append((start, end))
+    out, pos = [], 0
+    for start, end in sorted(drop):
+        out.append(text[pos:start])
+        pos = end
+    return "".join(out) + text[pos:]
 
 
 def anchor_of(heading):
-    """Kotva nadpisu tak, ako ju tvoria bežné prehliadače markdownu."""
-    text = re.sub(r"[`*_]", "", heading)
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = text.strip().lower()
-    text = re.sub(r"[^\w\- ]", "", text, flags=re.UNICODE)
-    return text.replace(" ", "-")
+    """Kotva nadpisu tak, ako ju tvorí GitHub: z textu bez zvýraznenia, odkazov a značiek HTML, malými písmenami,
+    medzera je pomlčka, z interpunkcie ostane len `-` a `_`."""
+    text = nfc(heading)
+    for _depth in range(2):         # odznak: obrázok v odkaze
+        text = _HEADING_LINK.sub(lambda m: "" if m.group(1) else m.group(2), text)
+    parts, pos = [], 0
+    for start, end in _code_spans(text):
+        parts.append(_TAG.sub("", text[pos:start]))
+        parts.append(text[start:end].replace("`", "").replace("_", "\0"))      # v kóde podčiarkovník nezvýrazňuje
+        pos = end
+    text = _no_emphasis("".join(parts) + _TAG.sub("", text[pos:])).replace("\0", "_")
+    return _NOT_ANCHOR.sub("", text.strip().lower()).replace(" ", "-")
+
+
+def _heading(line):
+    """(úroveň, text) nadpisu `## text ##`, alebo None."""
+    match = _HASHES.match(line)
+    if match is None:
+        return None
+    text = line[match.end():].strip()
+    bare = text.rstrip("#")
+    if not bare or bare[-1].isspace():          # koncové mriežky len za medzerou: `## C#`
+        text = bare.rstrip()
+    return (len(match.group(1)), text) if text else None
 
 
 class Page(object):
@@ -64,7 +152,10 @@ class Page(object):
         self.body_offset = 0
         self._split()
         self.headings = []        # (level, title, anchor, line)
-        self.prose = ""           # text bez blokov kódu, s rovnakými pozíciami
+        self._seen = {}           # kotva -> posledné číslo pridané k opakovanému nadpisu
+        self.prose = ""           # text bez blokov kódu a HTML komentárov, s rovnakými pozíciami
+        self._bare = None
+        self._anchors = None
         self._scan()
 
     def _split(self):
@@ -102,37 +193,133 @@ class Page(object):
 
     def _scan(self):
         out = []
-        seen = {}
-        fence = None              # otvárajúci plot bloku kódu (``` alebo ~~~ danej dĺžky), alebo None
+        self._breaks = [0]        # začiatky blokov textu: kód v riadku cez ne nesiaha
+        fence = None              # (otvárajúci plot bloku kódu, hĺbka citátu, v ktorom stojí), alebo None
+        comment = 0               # sem siaha HTML komentár
+        self._ahead = {}          # najbližší koniec komentára a prázdny riadok (`_next`)
+        paragraph = []            # riadky odseku, z ktorého môže byť nadpis podčiarknutý `===` alebo `---`
+        other = False             # zoznam, citát či tabuľka: `---` pod nimi je čiara, nie nadpis
         offset = 0
         for number, line in enumerate(self.text.split("\n"), 1):
-            in_body = offset >= self.body_offset
-            match = _FENCE.match(line.strip()) if in_body else None
-            if match and fence is None and not (match.group(1)[0] == "`" and "`" in match.group(2)):
-                fence = match.group(1)
+            start, offset = offset, offset + len(line) + 1
+            if start < self.body_offset:
                 out.append(" " * len(line))
-            elif match and fence is not None and match.group(1)[0] == fence[0] \
-                    and len(match.group(1)) >= len(fence) and not match.group(2).strip():
-                fence = None    # CommonMark: ten istý znak, aspoň taký dlhý, bez textu za ním
-                out.append(" " * len(line))
-            elif fence is not None or not in_body:
-                out.append(" " * len(line))
+                self._breaks.append(offset)
+                continue
+            quote = _QUOTE.match(line)
+            depth = quote.group(0).count(">") if quote else 0
+            if fence is not None and fence[1] and depth < fence[1]:
+                fence = None        # citát skončil a s ním aj blok kódu v ňom
+            if start < comment:
+                done = min(comment - start, len(line))
+                line = " " * done + line[done:]
+            content = line[quote.end():] if quote and (fence is None or depth == fence[1] > 0) else line
+            item = _ITEM.match(content) if fence is None else None
+            match = _FENCE.match(content[item.end() if item else 0:].strip())
+            if fence is not None:
+                if match and match.group(1)[0] == fence[0][0] and len(match.group(1)) >= len(fence[0]) \
+                        and not match.group(2).strip():
+                    fence = None    # CommonMark: ten istý znak, aspoň taký dlhý, bez textu za ním
+            elif match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                fence = (match.group(1), depth)
             else:
-                out.append(line)
-                match = _HEADING.match(line)
-                if match:
-                    anchor = anchor_of(match.group(2))
-                    count = seen.get(anchor, 0)
-                    seen[anchor] = count + 1
-                    if count:
-                        anchor = "%s-%d" % (anchor, count)
-                    self.headings.append((len(match.group(1)), match.group(2), anchor, number))
-            offset += len(line) + 1
+                match = None
+            if match or fence is not None:
+                out.append(" " * len(line))
+                self._breaks.append(offset)
+                paragraph, other = [], False
+                continue
+            if "<!--" in line:
+                line, comment = self._comments(line, start, comment)
+            out.append(line)
+            plain = line.strip()
+            heading = _heading(line)
+            marker = _MARKER.match(plain)
+            if heading:
+                self._add_heading(heading[0], heading[1], number)
+            elif paragraph and _UNDERLINE.match(line):
+                self._add_heading(1 if plain[0] == "=" else 2, " ".join(paragraph), number - len(paragraph))
+                heading = True
+            if heading or not plain:
+                self._breaks.extend([start, offset])
+                paragraph, other = [], False
+                continue
+            if marker or quote:
+                self._breaks.append(start)
+            if _RULE.match(plain):
+                paragraph, other = [], False
+            elif other or marker or quote or plain[0] in "|<" or (not paragraph and line[0].isspace()) \
+                    or _TABLE_RULE.match(plain):
+                paragraph, other = [], True
+            else:
+                paragraph.append(plain)
         self.prose = "\n".join(out)
+
+    def _next(self, needle, pos):
+        """Najbližší výskyt od `pos` (koniec textu = žiadny). Pýta sa odpredu dozadu, preto text prejde len raz."""
+        if self._ahead.get(needle, -1) < pos:
+            found = self.text.find(needle, pos)
+            self._ahead[needle] = len(self.text) if found < 0 else found
+        return self._ahead[needle]
+
+    def _comments(self, line, start, comment):
+        """Vybieli HTML komentáre, ktoré sa na riadku začínajú. Vráti (riadok, koniec posledného komentára)."""
+        spans, span = _code_spans(line), 0
+        pieces, pos, at = [], 0, line.find("<!--")
+        while at >= 0:
+            while span < len(spans) and spans[span][1] <= at:
+                span += 1
+            if start + at < comment or (span < len(spans) and spans[span][0] < at):       # v komentári alebo v kóde
+                at = line.find("<!--", at + 1)
+                continue
+            close = self._next("-->", start + at + 4)
+            block = not line[:at].strip() and at <= 3         # na začiatku riadku siaha aj cez prázdne riadky
+            if not block and (close == len(self.text) or self._next("\n\n", start + at) < close):
+                at = line.find("<!--", at + 1)
+                continue
+            comment = min(close + 3, len(self.text))
+            done = min(comment - start, len(line))
+            pieces.extend([line[pos:at], " " * (done - at)])
+            pos = done
+            at = line.find("<!--", done)
+        return "".join(pieces) + line[pos:], comment
+
+    def _add_heading(self, level, title, number):
+        base = anchor = anchor_of(title)
+        while anchor in self._seen:         # ako GitHub: `A`, `A`, `A-1` sú `a`, `a-1`, `a-1-1`
+            self._seen[base] += 1
+            anchor = "%s-%d" % (base, self._seen[base])
+        self._seen[anchor] = 0
+        self.headings.append((level, title, anchor, number))
+
+    @property
+    def bare(self):
+        """`prose` aj bez kódu v riadku (`` `…` ``, aj cez viac riadkov), s rovnakými pozíciami."""
+        if self._bare is None:
+            breaks = sorted(set(self._breaks + [len(self.prose)]))
+            out, pos = [], 0
+            for start, end in zip(breaks, breaks[1:]):
+                for first, last in _code_spans(self.prose, start, end):
+                    out.extend([self.prose[pos:first], _blank(self.prose[first:last])])
+                    pos = last
+            self._bare = "".join(out) + self.prose[pos:]
+        return self._bare
 
     @property
     def anchors(self):
-        return set(h[2] for h in self.headings)
+        """Kotvy nadpisov a značiek `<a id=…>`, `<a name=…>`."""
+        if self._anchors is None:
+            self._anchors = set(h[2] for h in self.headings)
+            for tag in _A_TAG.finditer(self.bare):
+                for match in _A_NAME.finditer(tag.group(1)):
+                    self._anchors.add(nfc(next((value for value in match.groups() if value), "")))
+            self._anchors.discard("")
+        return self._anchors
+
+    def closest_anchor(self, anchor):
+        """Veta `; najbližšia je `#…``, keď sa niektorá kotva stránky na hľadanú podobá, inak prázdny text."""
+        close = difflib.get_close_matches(anchor.lower(), sorted(self.anchors), 1)
+        return "; najbližšia je `#%s`" % close[0] if close else ""
 
     @property
     def body_words(self):
@@ -143,15 +330,16 @@ class Page(object):
         so zrušenými `\\` pred interpunkciou a s dekódovaným `%XX` (`moja%20téma.md`). Schému (`https:`)
         a kotvu za `#` určí cieľ pred dekódovaním, cestu a kotvu dekóduje každú zvlášť: `c%23.md` je
         súbor `c#.md`, `a%3Ab.md` súbor `a:b.md`. Odkaz so schémou má cestu None."""
-        text = _INLINE_CODE.sub(lambda m: " " * len(m.group(0)), self.prose)
         out = []
-        for match in _LINK.finditer(text):
+        for match in _LINK.finditer(self.bare):
+            if _escaped(self.bare, match.end(1)) or _escaped(self.bare, match.end(2)):      # `\[x](y)`, `[x\](y)`
+                continue
             raw = match.group("angle") if match.group("angle") is not None else match.group("plain")
             raw = _ESCAPED.sub(r"\1", raw)
             if not raw:
                 continue
             path, _, anchor = raw.partition("#")
-            out.append((unquote(raw), None if _SCHEME.match(raw) else unquote(path), unquote(anchor),
+            out.append((unquote(raw), None if _SCHEME.match(raw) else unquote(path), nfc(unquote(anchor)),
                         match.start()))
         return out
 
@@ -160,8 +348,7 @@ class Page(object):
         return [(target, pos) for target, _path, _anchor, pos in self.link_targets()]
 
     def wikilinks(self):
-        text = _INLINE_CODE.sub(lambda m: " " * len(m.group(0)), self.prose)
-        return [m.start() for m in _WIKILINK.finditer(text)]
+        return [m.start() for m in _WIKILINK.finditer(self.bare) if not _escaped(self.bare, m.start())]
 
     def section_lines(self, title):
         """Riadky sekcie druhej úrovne s daným názvom (alebo s jedným z názvov v n-tici), alebo None."""
@@ -191,10 +378,19 @@ class Page(object):
         return meta, list(self.meta_problems) + problems
 
 
-def list_pages(cfg):
-    """Všetky .md súbory pod wiki/, zoradené, ako cesty od koreňa projektu."""
+def list_pages(cfg, unreadable=None):
+    """Všetky .md súbory pod wiki/, zoradené, ako cesty od koreňa projektu.
+
+    Priečinok, ktorý sa nedá prečítať, nie je prázdny: ohlási sa cez `unreadable(cesta, prečo)`, bez neho je to
+    WikiError."""
+    def onerror(exc):
+        rel = os.path.relpath(getattr(exc, "filename", None) or cfg.wiki, cfg.root).replace(os.sep, "/")
+        why = "priečinok sa nedá prečítať (%s)" % (exc.strerror or exc.__class__.__name__)
+        if unreadable is None:
+            raise WikiError("%s: %s; jeho stránky by chýbali" % (rel, why))
+        unreadable(rel, why)
     out = []
-    for folder, dirs, files in os.walk(cfg.wiki):
+    for folder, dirs, files in os.walk(cfg.wiki, onerror=onerror):
         dirs.sort()
         for name in sorted(files):
             if name.endswith(".md"):
@@ -202,8 +398,8 @@ def list_pages(cfg):
     return out
 
 
-def load_pages(cfg):
-    return [Page(cfg.root, rel) for rel in list_pages(cfg)]
+def load_pages(cfg, unreadable=None):
+    return [Page(cfg.root, rel) for rel in list_pages(cfg, unreadable)]
 
 
 def decision_id(relpath):

@@ -19,6 +19,37 @@ EMPTY_DIRS = ("raw", "outbox", "wiki/decisions", "wiki/topics", "wiki/sources", 
 TMP_IGNORE = "/tools/wiki.tmp-*/"      # zvyšok kopírovania nástroja, ktoré niekto prerušil (riadok .gitignore)
 
 
+# Verejná pošta: doména adresy autora nepatrí firme, `allowed_email_domains` by s ňou povolila každú cudziu adresu.
+FREEMAIL = frozenset((
+    "gmail.com", "googlemail.com", "outlook.com", "outlook.sk", "outlook.cz", "hotmail.com", "live.com", "msn.com",
+    "icloud.com", "me.com", "mac.com", "yahoo.com", "ymail.com", "aol.com", "gmx.com", "gmx.net", "gmx.de", "web.de",
+    "mail.com", "zoho.com", "yandex.com", "yandex.ru", "mail.ru", "proton.me", "protonmail.com", "pm.me",
+    "tutanota.com", "tuta.com", "fastmail.com", "hey.com", "duck.com", "seznam.cz", "email.cz", "post.cz",
+    "centrum.cz", "atlas.cz", "volny.cz", "azet.sk", "zoznam.sk", "centrum.sk", "atlas.sk", "post.sk", "pobox.sk",
+    "wp.pl", "o2.pl", "onet.pl", "interia.pl", "freemail.hu", "citromail.hu"))
+
+
+def _outside(root, rel):
+    """Prvý priečinok na ceste `rel` (vrátane), ktorý vedie odkazom mimo projektu, alebo None.
+
+    Zápis cez taký odkaz by menil cudzie súbory; odkaz, ktorý ostáva v projekte, je v poriadku."""
+    parts = rel.replace(os.sep, "/").split("/")
+    for depth in range(1, len(parts) + 1):
+        here = "/".join(parts[:depth])
+        if not hooks.inside(os.path.join(root, here), root):
+            return here
+    return None
+
+
+def _refuse_outside(root, folders):
+    for folder in folders:
+        where = _outside(root, folder)
+        if where:
+            raise Refused("`%s` je odkaz (symlink) mimo projektu (%s); cez odkaz nezapisujem, preto som nič nezmenil; "
+                          "nahraď ho priečinkom a spusti príkaz znova"
+                          % (where, os.path.realpath(os.path.join(root, where))))
+
+
 def kit_root(explicit=None):
     root = os.path.abspath(explicit) if explicit else os.path.dirname(TOOL_DIR)
     if os.path.isdir(os.path.join(root, "template")) and os.path.isfile(os.path.join(root, "SCHEMA.md")):
@@ -161,14 +192,23 @@ def install_skills(kit, target, keep=False, skipped=None):
     súbor sa preskočí a jeho `.kit` (cesta od projektu) sa pridá do zoznamu `skipped`.
     """
     src = os.path.join(kit, "skills")
-    names = skill_names(kit)
+    files, linked = skill_files(kit), {}        # linked: {skill: odkaz mimo projektu, cez ktorý by sa zapisovalo}
+    for name, _new, rel in files:
+        where = _outside(target, os.path.dirname(os.path.join(SKILLS_DIR, rel)))
+        if where:
+            linked.setdefault(name, where)
+    link_notes = ["`%s` je odkaz (symlink) mimo projektu; cez odkaz nezapisujem, tieto skilly som neinštaloval: %s"
+                  % (where, ", ".join(n for n in sorted(linked) if linked[n] == where))
+                  for where in sorted(set(linked.values()))]
+    files = [item for item in files if item[0] not in linked]
+    names = [name for name in skill_names(kit) if name not in linked]
     if not names:
-        return []
+        return link_notes
     dest = os.path.join(target, SKILLS_DIR)
     backups = []        # zálohy súborov, ktorých doterajší obsah sa líšil od kitu (lokálna úprava alebo staršia verzia)
     beside = []         # pri `keep`: verzia z kitu zapísaná vedľa existujúceho súboru
     try:
-        for _name, new, rel in skill_files(kit):
+        for _name, new, rel in files:
             out = os.path.join(dest, rel)
             if keep and os.path.lexists(out):
                 # odkaz (aj rozbitý) je kolízia: cez odkaz sa nezapisuje
@@ -193,13 +233,13 @@ def install_skills(kit, target, keep=False, skipped=None):
             shutil.copyfile(new, out)
     except OSError as exc:
         if keep:
-            command = _keep_command(kit, dest)
+            command = _keep_command(files, dest)
         else:
             command = "mkdir -p %s && cp -R %s %s/" % (
                 shlex.quote(dest), " ".join(shlex.quote(os.path.join(src, n)) for n in names), shlex.quote(dest))
         return ["skilly sa nedali zapísať do %s (%s); ostatné je prenesené, spusti sám v termináli "
-                "a skilly potom commitni:\n    %s" % (dest, exc.strerror or exc, command)]
-    notes = ["skilly v .claude/skills/: %s" % ", ".join(names)] if names else []
+                "a skilly potom commitni:\n    %s" % (dest, exc.strerror or exc, command)] + link_notes
+    notes = ["skilly v .claude/skills/: %s" % ", ".join(names)] + link_notes
     if backups:
         notes.append("prepísal som skilly, ktoré sa líšili od kitu (staršia verzia alebo lokálna úprava); pôvodný "
                      "obsah je vedľa: %s; lokálnu úpravu prenes do kitu, potom zálohu zmaž" % ", ".join(backups))
@@ -209,10 +249,10 @@ def install_skills(kit, target, keep=False, skipped=None):
     return notes
 
 
-def _keep_command(kit, dest):
+def _keep_command(files, dest):
     """Príkaz, ktorý urobí to isté ako `install_skills(keep=True)`: nič existujúce neprepíše."""
     folders, copies = [], []
-    for _name, new, rel in skill_files(kit):
+    for _name, new, rel in files:
         out = os.path.join(dest, rel)
         if os.path.lexists(out):
             if (not os.path.islink(out) and _same_bytes(out, new)) or os.path.lexists(out + ".kit"):
@@ -229,13 +269,7 @@ def _keep_command(kit, dest):
 _BACKUP = re.compile(r"\.orig(\.\d+)?$")
 
 
-def _free_backup(path):
-    """`SKILL.md.orig`, a keď už existuje, `SKILL.md.orig.2`, … Doterajšia záloha sa neprepíše."""
-    candidate, number = path + ".orig", 1
-    while os.path.lexists(candidate):        # aj rozbitý odkaz je obsadené meno
-        number += 1
-        candidate = "%s.orig.%d" % (path, number)
-    return candidate
+_free_backup = hooks.free_backup        # `SKILL.md.orig`, `SKILL.md.orig.2`, …
 
 
 def _bytes(path):
@@ -263,22 +297,27 @@ def _render(text, values):
     return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: values.get(m.group(1), m.group(0)), text)
 
 
-def _copy_template(kit, target, values, overwrite=False):
+def _template_files(kit):
+    """[(cesta v šablóne, cesta v projekte)]"""
     src = os.path.join(kit, "template")
-    written = []
+    out = []
     for folder, dirs, files in os.walk(src):
         dirs.sort()
         for name in sorted(files):
             if name == ".DS_Store":
                 continue
-            rel = os.path.relpath(os.path.join(folder, name), src)
-            out_rel = ".gitignore" if rel == "gitignore" else rel
-            out = os.path.join(target, out_rel)
-            if os.path.exists(out) and not overwrite:
-                continue
-            write(out, _render(read(os.path.join(folder, name)), values))
-            written.append(out_rel)
-    return written
+            path = os.path.join(folder, name)
+            rel = os.path.relpath(path, src)
+            out.append((path, ".gitignore" if rel == "gitignore" else rel))
+    return out
+
+
+def _copy_template(kit, target, values):
+    """Zapíše súbory šablóny, ktoré v projekte ešte nie sú."""
+    for path, rel in _template_files(kit):
+        out = os.path.join(target, rel)
+        if not os.path.lexists(out):
+            write(out, _render(read(path), values))
 
 
 InitResult = collections.namedtuple("InitResult", "target notes ok")
@@ -293,8 +332,9 @@ def _check_repo(repo):
     """Overí `--repo` a vráti ho v tvare, ktorý číta aj `config` (`./app/` → `app`), alebo None."""
     if not repo:
         return None
-    if config.repo_problem(repo):
-        raise WikiError("--repo je názov priečinka vnútri projektu, nie cesta")
+    problem = config.repo_problem(repo)
+    if problem:
+        raise WikiError("--repo `%s`: %s" % (repo, problem))
     return config.clean_repo(repo)
 
 
@@ -335,8 +375,9 @@ def _values(kit, target, name, repo, email):
     repo = _check_repo(repo)
     _check_email(email)
     domains = ["example.com"]
-    if email and "@" in email and email.rsplit("@", 1)[1].lower() not in domains:
-        domains.append(email.rsplit("@", 1)[1].lower())      # autor commitov je vo wiki.yaml, jeho doména je povolená
+    if email and "@" in email and email.rsplit("@", 1)[1].lower() not in FREEMAIL.union(domains):
+        # Doména autora je povolená, okrem verejnej pošty; adresu samu `check` pozná z `commit_email`.
+        domains.append(email.rsplit("@", 1)[1].lower())
     kit_version = version(os.path.join(kit, "tool"))
     return {"PROJECT": name, "REPO": repo or "", "EMAIL": email or "", "KIT_VERSION": kit_version,
             "PROJECT_YAML": _yaml(name), "REPO_YAML": _yaml(repo) if repo else "null",
@@ -345,12 +386,82 @@ def _values(kit, target, name, repo, email):
 
 
 def _make_empty_dirs(target):
+    """Založí prázdne priečinky; odkaz na mieste priečinka nechá tak. Vráti vety pre výpis."""
+    links = []
     for folder in EMPTY_DIRS:
         full = os.path.join(target, folder)
+        if os.path.islink(full):
+            links.append("`%s`" % folder)
+            continue
         if not os.path.isdir(full):
             os.makedirs(full)
         if not os.listdir(full):
             write(os.path.join(full, ".gitkeep"), "")
+    return ["%s: odkaz (symlink) som nechal tak, cez odkaz nezapisujem" % ", ".join(links)] if links else []
+
+
+def _file_state(path):
+    """Obsah súboru (odkaz: kam vedie), None = nečitateľný súbor alebo priečinok."""
+    if os.path.islink(path):
+        return os.readlink(path)
+    try:
+        return _bytes(path)
+    except OSError:
+        return None
+
+
+def _committed(target, rel):
+    """Je súbor v poslednom commite presne taký, aký je na disku aj v indexe? Keď sa to nedá zistiť, nie."""
+    known = git(["ls-files", "--error-unmatch", "--", rel], target, check=False)
+    state = git(["status", "--porcelain", "--", rel], target, check=False)
+    return known.returncode == 0 and state.returncode == 0 and not state.stdout.strip()
+
+
+class _Written(object):
+    """Čo zapíše `init`: cesty pre prvý commit. Vzniká pred prvým zápisom, aby sa cudzie súbory neprimiešali.
+
+    Cesta sa skráti na prvý priečinok, ktorý ešte neexistuje; súbor, ktorý už existoval, sa ráta, len keď sa zmenil."""
+
+    def __init__(self, kit, target):
+        self.target = target
+        self.fresh = not [n for n in os.listdir(target) if n not in (".git", ".DS_Store")]
+        self.new, self.old = [], {}
+        # Riadky kitu sa do `.gitignore` len dopĺňajú: commit celého súboru by zobral aj necommitnuté zmeny používateľa.
+        self.kept = os.path.lexists(os.path.join(target, ".gitignore")) and not _committed(target, ".gitignore")
+        rels = [rel for _path, rel in _template_files(kit)] + ["wiki/SCHEMA.md", "tools/wiki"]
+        rels += [os.path.join(SKILLS_DIR, rel) for _name, _path, rel in skill_files(kit)]
+        for folder in EMPTY_DIRS:
+            full = os.path.join(target, folder)
+            if not os.path.isdir(full) or not os.listdir(full):
+                rels.append(folder + "/.gitkeep")
+        for rel in rels:
+            folder = os.path.realpath(os.path.join(target, os.path.dirname(rel)))
+            if not hooks.inside(folder, target) or (rel.endswith("/.gitkeep")
+                                                    and os.path.islink(os.path.join(target, os.path.dirname(rel)))):
+                continue            # sem `init` nezapisuje
+            # odkaz vnútri projektu: git chce skutočnú cestu
+            rel = os.path.normpath(os.path.join(os.path.relpath(folder, os.path.realpath(target)),
+                                                os.path.basename(rel))).replace(os.sep, "/")
+            parts = rel.split("/")
+            missing = [here for here in ("/".join(parts[:n]) for n in range(1, len(parts) + 1))
+                       if not os.path.lexists(os.path.join(target, here))]
+            if not missing:
+                self.old[rel] = _file_state(os.path.join(target, rel))
+            elif missing[0] not in self.new:
+                self.new.append(missing[0])
+
+    def paths(self, planned=()):
+        """Zapísané cesty; `planned` pridá aj plánované, ktoré ešte nie sú (nástroj, čo sa nepodarilo skopírovať)."""
+        old = [rel for rel in self.old if not (rel == ".gitignore" and self.kept)]
+        out = [rel for rel in self.new if rel in planned or os.path.lexists(os.path.join(self.target, rel))]
+        return sorted(out + [rel for rel in old if _file_state(os.path.join(self.target, rel)) != self.old[rel]])
+
+    def commands(self, message, paths):
+        """Príkaz na prvý commit pre človeka; v pôvodne prázdnom priečinku stačí `add -A`."""
+        where = shlex.quote(self.target)
+        what = "" if self.fresh else " -- " + " ".join(shlex.quote(p) for p in paths)
+        return "git -C %s add%s && git -C %s commit -q -m %s%s" % (
+            where, what or " -A", where, shlex.quote(message), what)
 
 
 def init(path, name, repo=None, email=None, commit=True, kit=None, adopt=False):
@@ -372,6 +483,12 @@ def init(path, name, repo=None, email=None, commit=True, kit=None, adopt=False):
         if os.path.lexists(os.path.join(target, existing)):
             raise WikiError("%s už obsahuje `%s`; existujúcu wiki prevezmi cez `wiki init <cesta> --name … "
                             "--adopt` (nič existujúce neprepíše)" % (target, existing))
+    _refuse_outside(target, ("tools",))
+    for folder in ("raw", "outbox", "tools"):
+        full = os.path.join(target, folder)
+        if os.path.lexists(full) and not os.path.isdir(full) and (folder == "tools" or not os.path.islink(full)):
+            raise WikiError("`%s` v %s nie je priečinok, ale má tam byť priečinok; nič som nezapísal"
+                            % (folder, target))
     if not os.path.isdir(target):
         os.makedirs(target)
     if not os.path.isdir(os.path.join(target, ".git")):
@@ -380,25 +497,28 @@ def init(path, name, repo=None, email=None, commit=True, kit=None, adopt=False):
     _check_email(derived, derived=True)
     email = email or derived
     values = _values(kit, target, name, repo, email)
+    written = _Written(kit, target)
+    had_ignore = os.path.lexists(os.path.join(target, ".gitignore"))
     _copy_template(kit, target, values)
-    _make_empty_dirs(target)
+    dir_notes = _make_empty_dirs(target)
     try:
         _copy_tool(kit, os.path.join(target, "tools", "wiki"))
         copy_failed = None
     except OSError as exc:      # ostatné dokončím; nástroj potom prenesie `upgrade` z kitu
         copy_failed = _copy_failure(exc, target)
     shutil.copyfile(os.path.join(kit, "SCHEMA.md"), os.path.join(target, "wiki", "SCHEMA.md"))
-    notes = install_skills(kit, target) + _email_notes(email, derived)
-    if repo:
-        ignore = os.path.join(target, ".gitignore")
-        write(ignore, read(ignore).rstrip("\n") + "\n/%s/\n" % repo.strip("/"))
+    notes = install_skills(kit, target) + dir_notes + _email_notes(email, derived)
+    lines = [line for line in read(os.path.join(kit, "template", "gitignore")).split("\n") if line.strip()]
+    ignore_notes = _ensure_ignored(target, *(lines + (["/%s/" % repo.strip("/")] if repo else [])))
+    if had_ignore:      # do vlastného súboru používateľa: povedať, čo pribudlo
+        notes.extend(ignore_notes)
     if email and not derived:
         current = git(["config", "user.email"], target, check=False).stdout.strip()
         if current != email:
             git(["config", "user.email", email], target)
             notes.append("nastavil som lokálne user.email = %s" % email)
     cfg = config.load(target)
-    build.run(cfg)
+    build.run(cfg, new=True)
     try:
         hooks.install_own(cfg)
     except (WikiError, OSError) as exc:
@@ -406,16 +526,32 @@ def init(path, name, repo=None, email=None, commit=True, kit=None, adopt=False):
     ok = True
     message = "kit: založenie wiki zo šablóny (kit %s)" % values["KIT_VERSION"]
     if copy_failed:
-        raise Refused("\n".join([_init_unfinished(kit, target, copy_failed, message if commit else None)] +
+        raise Refused("\n".join([_init_unfinished(kit, written, copy_failed, message if commit else None)] +
                                 ["- %s" % note for note in notes]))
     if commit:
         who = git(["config", "user.email"], target, check=False).stdout.strip()
-        if not who:
-            notes.append(first_commit_hint(target, message))
+        paths = written.paths()
+        ignored = set(git(["check-ignore", "--"] + paths, target, check=False).stdout.split("\n"))
+        if ignored.intersection(paths):
+            notes.append("v prvom commite nie je %s, ignoruje to gitignore"
+                         % ", ".join(p for p in paths if p in ignored))
+        paths = [p for p in paths if p not in ignored]
+        if written.kept and not os.path.islink(os.path.join(target, ".gitignore")):     # o odkaze už veta je
+            notes.append(".gitignore v prvom commite nie je, lebo si v ňom mal necommitnuté zmeny; commitni ho sám")
+        if not paths:       # `git commit --` bez ciest by commitol to, čo si pripravil používateľ
+            notes.append("prvý commit som nerobil: všetko, čo som zapísal, ignoruje gitignore")
+            ok = False
+        elif not who:
+            notes.append(first_commit_hint(target, message) if written.fresh else
+                         "git nemá user.email, prvý commit som nerobil; príkaz znova nespúšťaj, nastav e-mail a "
+                         "commitni sám:\n    git -C %s config user.email <e-mail> && %s"
+                         % (shlex.quote(target), written.commands(message, paths)))
             ok = False
         else:
-            git(["add", "-A"], target)
-            res = git(["commit", "-q", "-m", message], target, check=False)
+            # len vlastné súbory: čo v priečinku bolo alebo už bolo pripravené na commit, ostane tak
+            res = git(["add", "--"] + paths, target, check=False)
+            if res.returncode == 0:
+                res = git(["commit", "-q", "-m", message, "--"] + paths, target, check=False)
             if res.returncode != 0:
                 notes.append("prvý commit zlyhal: %s" % (res.stderr.strip() or res.stdout.strip()))
                 ok = False
@@ -424,17 +560,17 @@ def init(path, name, repo=None, email=None, commit=True, kit=None, adopt=False):
     return InitResult(target, notes, ok)
 
 
-def _init_unfinished(kit, target, why, message):
+def _init_unfinished(kit, written, why, message):
     """Veta pre `init`, ktorému sa nepodarilo skopírovať nástroj: presný príkaz, ktorý založenie dokončí.
 
     `init` znova nejde (priečinok už má `wiki/wiki.yaml`) a `tools/wiki/wiki` v projekte nie je;
     nástroj preto prenesie `upgrade` spustený z kitu. `message` je správa prvého commitu, None = bez commitu."""
-    where = shlex.quote(target)
+    target = written.target
     command = " ".join(shlex.quote(part) for part in [os.path.join(kit, "tool", "wiki"), "--root", target, "upgrade"])
     tail = ""
     if message:
         if git(["config", "user.email"], target, check=False).stdout.strip():
-            command += " && git -C %s add -A && git -C %s commit -q -m %s" % (where, where, shlex.quote(message))
+            command += " && " + written.commands(message, written.paths(planned=("tools", "tools/wiki")))
         else:
             tail = "; git nemá user.email, prvý commit urob sám, keď ho nastavíš"
     return ("%s; projekt je inak založený, prvý commit som nerobil%s; po odstránení príčiny dokonči založenie "
@@ -514,6 +650,11 @@ class _Plan(object):
     def need_dirs(self, rel):
         """Overí, že rodičia cesty sú priečinky alebo ešte neexistujú a že sa do nich dá zapísať."""
         parts = rel.split("/")[:-1]
+        where = _outside(self.target, "/".join(parts)) if parts else None
+        if where:
+            self.problem("`%s` je odkaz (symlink) mimo projektu (%s) a cez odkaz nezapisujem"
+                         % (where, os.path.realpath(self.full(where))))
+            return
         for depth in range(len(parts), -1, -1):
             here = "/".join(parts[:depth])
             full = self.full(here) if here else self.target
@@ -713,6 +854,7 @@ def upgrade(cfg, kit=None, finish=False, allow_downgrade=False):
     kit = kit_root(kit or cfg.kit)
     if kit is None:
         raise WikiError("neviem, kde je kit: doplň `kit:` do wiki/wiki.yaml alebo zadaj --kit <cesta>")
+    _refuse_outside(cfg.root, ("tools", "wiki", "wiki/templates"))
     target = os.path.join(cfg.root, "tools", "wiki")
     notes = []
     if not finish:
@@ -756,18 +898,24 @@ def _write_key(root, key, value):
     return []
 
 
-def _ensure_ignored(root, line):
-    """Doplní riadok do `.gitignore` projektu, ak tam nie je; nič iné nemení. Vráti vety pre výpis."""
+def _ensure_ignored(root, *lines):
+    """Doplní do `.gitignore` projektu riadky, ktoré tam nie sú; nič iné nemení. Vráti vety pre výpis."""
     path = os.path.join(root, ".gitignore")
+    missing = lines
     try:
+        if os.path.islink(path):
+            raise OSError(None, "je to odkaz (symlink), cez odkaz nezapisujem")
         current = read(path) if os.path.lexists(path) else ""
-        if line in set(have.strip() for have in current.split("\n")):
+        have = set(line.strip() for line in current.split("\n"))
+        missing = [line for line in lines if line.strip() not in have]
+        if not missing:
             return []
         prefix = "" if not current or current.endswith("\n") else "\n"
-        write(path, current + prefix + line + "\n")
+        write(path, current + prefix + "".join(line + "\n" for line in missing))
     except (OSError, ValueError) as exc:
-        return ["do .gitignore som nedoplnil `%s` (%s); doplň ho sám" % (line, getattr(exc, "strerror", None) or exc)]
-    return ["do .gitignore som doplnil `%s`" % line]
+        return ["do .gitignore som nedoplnil %s (%s); doplň to sám" % (
+            ", ".join("`%s`" % line for line in missing), getattr(exc, "strerror", None) or exc)]
+    return ["do .gitignore som doplnil %s" % ", ".join("`%s`" % line for line in missing)]
 
 
 class KeyNotSet(WikiError):
@@ -870,9 +1018,13 @@ def _finish(cfg, kit):
         notes.extend(install_skills(kit, cfg.root))
     else:
         notes.append("skilly som neinštaloval (`skills: false` vo wiki/wiki.yaml)")
+    backups = []
     try:
-        hooks.install_own(cfg)
+        hooks.install_own(cfg, backups=backups)
     except (WikiError, OSError) as exc:
         notes.append("hooky sa nepodarilo nasadiť (%s)" % exc)
+    if backups:
+        notes.append("hook wiki bol lokálne upravený, nahradil som ho; pôvodný je v priečinku hookov ako %s"
+                     % ", ".join(backups))
     notes.append("teraz spusti `tools/wiki/wiki build` a `tools/wiki/wiki check`")
     return notes

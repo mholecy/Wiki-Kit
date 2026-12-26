@@ -1,0 +1,339 @@
+# -*- coding: utf-8 -*-
+"""Audit 0.1.10, A1, A5, A6, A7, A12, A13: chýbajúci register, čo smie do baseline,
+wiki.yaml, neznáme priečinky, drobnosti.
+
+Spustenie: cd tool/tests && python3 -m unittest test_audit_a_rules -v
+"""
+import os
+import re
+import shutil
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from support import KIT, TODAY, TOPIC_HEAD, Base, sh, snapshot  # noqa: E402
+
+from wikitool import build, check, config, invariants, pages  # noqa: E402
+from wikitool.util import WikiError, plural, read, write  # noqa: E402
+
+TASK = "- {id: %s, title: x, priority: 3, status: %s, owner: it-tim, updated: 2026-01-02}\n"
+NEVER = ("generated-stale", "not-canonical", "staged", "unreadable", "unscanned")
+
+
+def is_root():
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+class RuleBase(Base):
+    def by_code(self, code, staged=False):
+        return [f for f in check.Checker(config.load(self.root), today=TODAY).run(staged=staged) if f.code == code]
+
+    def git(self, *args):
+        return sh(["git"] + list(args), self.root)
+
+    def commit(self):
+        self.build()
+        self.git("add", "-A")
+        res = self.git("commit", "-q", "-m", "update: x")
+        self.assertEqual(res.returncode, 0, res.stdout)
+
+
+class MissingRegisterTest(RuleBase):
+    def test_build_refuses_and_writes_nothing(self):
+        self.commit()
+        for name in ("tasks", "people", "glossary"):
+            rel = "wiki/records/%s.yaml" % name
+            text = read(self.path(rel))
+            os.remove(self.path(rel))
+            self.put("wiki/topics/nova-%s.md" % name, TOPIC_HEAD + "# N\n")        # inak by build nemal čo zapísať
+            before = snapshot(self.root)
+            code, out = self.wiki("build")
+            self.assertEqual(code, 2, out)
+            self.assertIn(rel, out)
+            self.assertIn("git checkout HEAD -- %s" % rel, out)
+            self.assertIn("`[]`", out)
+            self.assertEqual(snapshot(self.root), before)
+            found = [f for f in self.findings() if f.path == rel]
+            self.assertEqual([f.level for f in found], ["error"], [f.render() for f in found])
+            self.assertIn("git checkout HEAD -- %s" % rel, found[0].msg)
+            self.assertIn("`[]`", found[0].msg)
+            self.assertNotIn("spusti `wiki build`", found[0].msg)
+            self.assertEqual(self.by_code("generated-stale"), [])      # prehľady sa bez registra porovnať nedajú
+            # baseline ho neskryje
+            self.wiki("check", "--update-baseline")
+            self.assertEqual(self.wiki("check")[0], 1)
+            os.remove(self.path(check.BASELINE))
+            self.put(rel, text)
+            self.build()
+
+    def test_empty_list_register_is_fine(self):
+        self.put("wiki/records/glossary.yaml", "[]\n")
+        self.build()
+        self.assertClean()
+
+    def test_records_folder_without_permission_is_not_missing(self):
+        if is_root():
+            self.skipTest("root vojde aj do priečinka bez práva")
+        self.commit()
+        os.chmod(self.path("wiki/records"), 0)
+        self.addCleanup(os.chmod, self.path("wiki/records"), 0o755)
+        code, out = self.wiki("build")
+        self.assertEqual(code, 2, out)
+        self.assertIn("Permission denied", out)
+        self.assertNotIn("git checkout", out)
+
+    def test_lost_archive_is_a_warning(self):
+        self.put("wiki/records/tasks.yaml", TASK % ("A1", "done"))
+        self.commit()
+        rel = "wiki/archive/tasks.yaml"
+        self.assertTrue(os.path.isfile(self.path(rel)))
+        self.assertClean()
+        os.remove(self.path(rel))
+        found = [f for f in self.findings() if f.path == rel]
+        self.assertEqual([f.level for f in found], ["warning"])
+        self.assertIn("git checkout HEAD -- %s" % rel, found[0].msg)
+        self.git("rm", "-q", "--cached", rel)
+        self.git("commit", "-q", "-m", "update: bez archívu")
+        self.assertEqual([f for f in self.findings() if f.path == rel], [])
+
+    def refused(self, rel, *args):
+        before = snapshot(self.root)
+        code, out = self.wiki(*args)
+        self.assertEqual(code, 2, (args, out))
+        self.assertIn("git checkout HEAD -- %s" % rel, out)
+        self.assertIn("`[]`", out)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_build_and_id_refuse_when_archive_is_lost(self):
+        """Nový archív len s dnešnou úlohou by stratu zakryl a `id` by dal staré ID druhýkrát."""
+        self.put("wiki/records/tasks.yaml", TASK % ("A7", "done"))
+        self.commit()
+        rel = "wiki/archive/tasks.yaml"
+        old = read(self.path(rel))
+        os.remove(self.path(rel))
+        for status in ("todo", "done"):         # aj build, ktorý by do archívu nič nezapísal
+            self.put("wiki/records/tasks.yaml", TASK % ("A2", status))
+            self.refused(rel, "build")
+            self.refused(rel, "id", "A")
+        self.assertEqual(self.wiki("id", "Q")[0], 0)        # archív otázok nikdy nebol
+        self.put(rel, old)
+        self.assertEqual(self.wiki("id", "A"), (0, "A8\n"))
+        self.build()
+        self.put(rel, "[]\n")                   # vlastník archív naozaj nechce
+        self.build()
+        self.assertClean()
+
+    def test_id_q_refuses_when_archive_is_lost(self):
+        rel = "wiki/archive/questions.yaml"
+        self.put(rel, "[]\n")
+        self.commit()
+        os.remove(self.path(rel))
+        self.refused(rel, "id", "Q")
+        self.assertEqual(self.wiki("id", "A")[0], 0)
+
+    def test_lost_archive_without_commit_is_as_before(self):
+        self.put("wiki/records/tasks.yaml", TASK % ("A1", "done"))
+        self.build()
+        os.remove(self.path("wiki/archive/tasks.yaml"))
+        self.assertEqual(self.wiki("id", "A"), (0, "A1\n"))
+        self.build()
+        shutil.rmtree(self.path(".git"))
+        self.assertEqual(self.wiki("id", "A"), (0, "A1\n"))
+        self.build()
+
+
+class BaselineTest(RuleBase):
+    def test_never_stored_and_counted(self):
+        self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n[zlý](nie.md)\n")
+        self.put("raw/x.pdf", "%PDF")
+        code, out = self.wiki("check", "--update-baseline")
+        self.assertEqual(code, 0, out)
+        stored = read(self.path(check.BASELINE))
+        self.assertIn("broken-link|", stored)
+        for code_ in NEVER:
+            self.assertNotIn(code_ + "|", stored)
+        skipped = len([f for f in self.findings() if f.code in NEVER])
+        self.assertGreater(skipped, 2)
+        self.assertIn("%s som nezapísal" % plural(skipped, "nález", "nálezy", "nálezov"), out)
+        self.assertIn("generated-stale", out)
+        self.assertEqual(self.wiki("check")[0], 1)
+        self.build()
+        self.assertEqual(self.wiki("check")[0], 0)
+
+    def test_nothing_skipped_says_nothing(self):
+        self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n[zlý](nie.md)\n")
+        self.build()
+        self.assertNotIn("nezapísal", self.wiki("check", "--update-baseline")[1])
+
+    def test_old_baseline_keys_do_not_hide(self):
+        self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n")
+        keys = [f.key for f in self.findings()]
+        self.assertTrue(any(key.startswith("generated-stale|") for key in keys), keys)
+        self.assertTrue(any(key.startswith("not-canonical|") for key in keys), keys)
+        self.put(check.BASELINE, "\n".join(keys) + "\n")
+        code, out = self.wiki("check")
+        self.assertEqual(code, 1, out)
+        self.assertIn("[generated-stale]", out)
+        self.assertIn("[not-canonical]", out)
+
+
+class ConfigTest(RuleBase):
+    def problems(self, text):
+        base = "project: P\n"
+        write(self.path("wiki/wiki.yaml"), base + text)
+        return config.load(self.root).problems()
+
+    def test_unknown_key_with_hint(self):
+        out = self.problems("scan_rav: false\nallowed_domains: []\n1: x\nqqqq: 1\n")
+        self.assertEqual(len(out), 4, out)
+        self.assertIn("`scan_rav`", out[0])
+        self.assertIn("`scan_raw`", out[0])
+        self.assertIn("`allowed_email_domains`", out[1])
+        self.assertNotIn("mal si na mysli", out[3])
+        self.assertIn("config", self.codes("error"))
+
+    def test_template_and_all_known_keys_are_fine(self):
+        self.assertEqual(self.problems("kit: null\nkit_version: 1\nrepo: app\ncommit_email: a@example.com\nskills: true\n"
+                                       "org: null\ngates: []\nallowed_email_domains: [example.com]\nscan_raw: true\n"
+                                       "allow_sensitive: ['0905 123 456']\nlimits: {}\nguard: {}\n"), [])
+        self.assertEqual(self.problems("commit_email: null\nallow_sensitive: null\n"), [])
+        self.assertEqual(self.problems("commit_email: ''\n"), [])
+
+    def test_values_that_would_silently_do_nothing(self):
+        for text, needle in (("commit_email: 123\n", "`commit_email`"), ("commit_email: [a@x.sk]\n", "`commit_email`"),
+                             ("allow_sensitive: [+421905123456]\n", "úvodzoviek"),
+                             ("allow_sensitive: [2026-12-15]\n", "úvodzoviek"),
+                             ("allowed_email_domains: [1]\n", "`allowed_email_domains`"),
+                             ("allowed_email_domains: ['@firma.sk']\n", "napíš `firma.sk`"),
+                             ("allowed_email_domains: ['*.firma.sk']\n", "napíš `firma.sk`"),
+                             ("allowed_email_domains: ['.firma.sk']\n", "napíš `firma.sk`"),
+                             ("allowed_email_domains: ['jana@firma.sk']\n", "`allow_sensitive`")):
+            out = self.problems(text)
+            self.assertEqual(len(out), 1, (text, out))
+            self.assertIn(needle, out[0], text)
+
+    def test_repo_must_not_be_a_wiki_folder(self):
+        for repo in ("wiki", "raw", "outbox", "tools", "./wiki/", "raw/x", "wiki/app", "tools/wiki"):
+            out = self.problems("repo: %s\n" % repo)
+            self.assertEqual(len(out), 1, (repo, out))
+            self.assertIsNone(config.load(self.root).repo, repo)
+        for repo in ("app", "tools-app", "tools/app", "wikipedia", "src/raw"):
+            self.assertEqual(self.problems("repo: %s\n" % repo), [], repo)
+
+    def test_kit_relative_and_home(self):
+        self.problems("kit: ../wiki-kit\n")
+        self.assertEqual(config.load(self.root).kit, os.path.join(self.tmp, "wiki-kit"))
+        self.problems("kit: ~/wiki-kit\n")
+        self.assertEqual(config.load(self.root).kit, os.path.join(os.path.expanduser("~"), "wiki-kit"))
+        self.problems("kit: null\n")
+        self.assertIsNone(config.load(self.root).kit)
+
+
+class UnknownDirTest(RuleBase):
+    def test_one_warning_per_folder(self):
+        self.put("wiki/poznamky/a.md", "# A\n")
+        self.put("wiki/poznamky/hlbsie/b.md", "# B\n")
+        self.put("wiki/meetings/c.md", "# C\n")
+        self.put("wiki/volne.md", "# V\n")
+        self.put("wiki/README.md", "# R\n")
+        self.put("wiki/obrazky/x.txt", "x\n")
+        self.build()
+        found = self.by_code("unknown-dir")
+        self.assertEqual([(f.level, f.path) for f in found],
+                         [("warning", "wiki"), ("warning", "wiki/meetings"), ("warning", "wiki/poznamky")])
+        self.assertIn("2 stránky", found[0].msg)
+        self.assertIn("2 stránky", found[2].msg)
+        self.assertNotIn("SCHEMA", found[0].msg)
+
+    def test_known_folders_are_silent(self):
+        for rel in ("wiki/topics/sklad/a.md", "wiki/archive/work/b.md", "wiki/templates/moj.md", "wiki/checks/c.md"):
+            self.put(rel, TOPIC_HEAD + "# A\n")
+        self.build()
+        self.assertEqual(self.by_code("unknown-dir"), [])
+
+
+class SmallThingsTest(RuleBase):
+    def test_mixed_keys_in_invariants(self):
+        item = "- id: I-1\n  question: Q\n  must_contain: [a]\n  reviewed: 2026-01-01\n  %s: x\n"
+        for keys in ("1: a\n  zly", "null: a\n  zly", "2026-01-01: a\n  1.5", "[a, b]: a\n  zly", "true: a\n  1"):
+            _items, problems = invariants.parse(item % keys)
+            self.assertTrue(any("neznáme pole" in p for p in problems) or "YAML" in problems[0], problems)
+        for text in ("- 1\n- [a]\n- {1: 2}\n- null\n", "{1: 2}",
+                     "- {id: I-1, must_contain: 5, depends: 1, question: [a]}",
+                     "- {id: I-1, must_contain: {a: 1}, must_not_contain: null, reviewed: 5}"):
+            self.assertTrue(invariants.parse(text)[1], text)
+
+    def test_superseded_by_itself(self):
+        self.put("wiki/decisions/D-001-a.md", "---\ntitle: A\ntype: decision\nstatus: superseded\ndate: 2026-01-01\n"
+                 "superseded_by: D-001\n---\n# A\n")
+        self.build()
+        found = [f for f in self.findings() if f.level == "error"]
+        self.assertEqual(len(found), 1, [f.render() for f in found])
+        self.assertIn("samo seba", found[0].msg)
+
+    def summary(self, bullets):
+        self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n\n## V skratke\n%s\n## Príjem\nText.\n" % bullets)
+        self.build()
+        return [f for f in self.findings() if f.code.startswith("shape")]
+
+    def test_wrapped_bullets(self):
+        good = "- **Beží** prvá časť\n  a pokračuje [detail](#príjem)\n" * 3
+        self.assertEqual([f.render() for f in self.summary(good)], [])
+        lazy = "- **Beží** prvá časť\na pokračuje [detail](#príjem)\n" * 3
+        self.assertEqual([f.render() for f in self.summary(lazy)], [])
+        long = "- a [d](#príjem)\n- b [d](#príjem)\n- c [d](#príjem) %s\n  %s\n" % ("slovo " * 25, "slovo " * 25)
+        self.assertEqual([f.code for f in self.summary(long)], ["shape-long"])
+        # odsek za prázdnym riadkom a vnorená odrážka k odrážke nepatria
+        nested = "- a [d](#príjem)\n- b [d](#príjem)\n- c bez odkazu\n  - [d](#príjem)\n\n[d](#príjem)\n"
+        self.assertEqual([f.code for f in self.summary(nested)], ["shape-nolink"])
+
+    def test_catalog_href_percent_and_hash(self):
+        for name in ("c#.md", "100%25.md", "a%20b.md", "50% zľava.md"):
+            self.put("wiki/topics/%s" % name, TOPIC_HEAD + "# A\n")
+        self.build()
+        page = pages.Page(self.root, "wiki/catalog.md")
+        targets = sorted(path for _t, path, _a, _p in page.link_targets())
+        self.assertEqual(targets, sorted("topics/" + n for n in ("c#.md", "100%25.md", "a%20b.md", "50% zľava.md")))
+
+    def test_clash_message_for_reopened_item(self):
+        self.put("wiki/records/tasks.yaml", TASK % ("A1", "done"))
+        self.build()
+        self.put("wiki/records/tasks.yaml", TASK % ("A1", "todo"))
+        with self.assertRaises(WikiError) as caught:
+            build.run(config.load(self.root))
+        self.assertIn("zmaž", str(caught.exception))
+        self.assertIn("wiki/archive/tasks.yaml", str(caught.exception))
+        self.assertIn("premenuj", str(caught.exception))
+
+    def test_unreadable_folder_is_never_empty(self):
+        if is_root():
+            self.skipTest("root prečíta aj priečinok bez práva")
+        self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n")
+        self.build()
+        os.chmod(self.path("wiki/topics"), 0)
+        self.addCleanup(os.chmod, self.path("wiki/topics"), 0o755)
+        catalog = read(self.path("wiki/catalog.md"))
+        with self.assertRaises(WikiError) as caught:
+            pages.list_pages(config.load(self.root))
+        self.assertIn("wiki/topics", str(caught.exception))
+        code, out = self.wiki("build")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(read(self.path("wiki/catalog.md")), catalog)
+        code, out = self.wiki("check")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(len(re.findall(r"\[unreadable\] wiki/topics:", out)), 1, out)
+        self.assertNotIn("generated-stale", out)
+        out = self.wiki("agenda", "it-tim")[1]
+        self.assertIn("rozhodnutia sa nedajú prečítať (wiki/topics", out)       # zvyšok projektu v agende ostane
+
+
+class SkillTest(unittest.TestCase):
+    def test_skill_names_new_codes_within_limit(self):
+        text = read(os.path.join(KIT, "skills", "wiki-check", "SKILL.md"))
+        for code in ("unscanned", "unknown-dir", "immutable"):
+            self.assertIn("`%s`" % code, text)
+        self.assertLess(len(text.split()), 450)
+
+
+if __name__ == "__main__":
+    unittest.main()

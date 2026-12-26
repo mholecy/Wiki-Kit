@@ -1,14 +1,15 @@
 """`wiki build`: kanonický tvar registrov, archivácia uzavretých položiek, generované prehľady.
 
-Výstup závisí len od obsahu súborov vo wiki. Nikdy nie od dnešného dátumu ani
-od `git log`, inak by kontrola „sedí s čerstvým vygenerovaním“ padala sama od seba.
+Čo sa zapíše, závisí len od obsahu súborov vo wiki. Nikdy nie od dnešného dátumu ani od gitu, inak by kontrola
+„sedí s čerstvým vygenerovaním“ padala sama od seba. Posledný commit rozhoduje len o tom, či sa vôbec zapisuje:
+archív, ktorý je v ňom a na disku chýba, build zastaví.
 """
 import os
 
 from . import schema
-from .pages import decision_id, load_pages
+from .pages import decision_id, list_pages, load_pages
 from .records import Records
-from .util import WikiError, natural_key, plural, write, words
+from .util import WikiError, git, natural_key, plural, unreadable_reason, write, words
 
 MARK = "<!-- GENEROVANÉ príkazom `wiki build`. Neupravuj ručne: zmeň records/, decisions/ alebo wiki.yaml. -->"
 BRIEF_CAPS = {"tasks": 12, "questions": 10, "proposed": 8, "work": 10}
@@ -31,7 +32,7 @@ def _text(value):
 
 def _href(relpath):
     """Cieľ odkazu na stránku (cesta od `wiki/`); s medzerou či zátvorkou v `<…>`, inak by odkaz nefungoval."""
-    target = relpath[len("wiki/"):].replace("<", "%3C").replace(">", "%3E")
+    target = relpath[len("wiki/"):].replace("%", "%25").replace("#", "%23").replace("<", "%3C").replace(">", "%3E")
     return "<%s>" % target if any(ch in target for ch in " \t()") else target
 
 
@@ -301,9 +302,58 @@ def planned_registers(records):
     return dict(register_steps(records))
 
 
-def run(cfg):
-    """Vykoná build. Vráti zoznam zmenených súborov (cesty od koreňa)."""
+def missing_register(reg):
+    """Veta o živom registri, ktorý na disku nie je (alebo sa k nemu nedá dostať), alebo None. Chýbajúci register
+    nie je prázdny: `build` by ho založil prázdny a stratu by zakryl."""
+    if reg.exists:
+        return None
+    try:
+        os.stat(reg.path)
+    except FileNotFoundError:
+        return ("register chýba; obnov ho z gitu (`git checkout HEAD -- %s`), alebo ak má byť naozaj prázdny, založ ho "
+                "s obsahom `[]`" % reg.relpath)
+    except OSError as exc:
+        return unreadable_reason(exc)
+    return "na mieste registra nie je súbor"
+
+
+def lost_archives(cfg, records):
+    """Cesty archívov registrov, ktoré sú v poslednom commite, ale na disku chýbajú. Archív, ktorý ešte nevznikol,
+    ani projekt bez gitu nevadí."""
+    gone = [reg.relpath for reg in records.archive.values() if not os.path.lexists(reg.path)]
+    if not gone:
+        return []
+    try:
+        res = git(["ls-tree", "--name-only", "HEAD", "--"] + gone, cfg.root, check=False)
+    except WikiError:
+        return []
+    return sorted(set(gone) & set(res.stdout.split("\n"))) if res.returncode == 0 else []
+
+
+def lost_archive(rel):
+    """Veta o archíve z `lost_archives`."""
+    return ("archív je v poslednom commite, ale na disku chýba; obnov ho z gitu (`git checkout HEAD -- %s`), alebo ak "
+            "ho naozaj nechceš, založ ho s obsahom `[]`" % rel)
+
+
+def require_archives(cfg, records, what, names=None):
+    """Bez strateného archívu by build založil nový a stratu zakryl a `id` by dal použité ID druhýkrát: odmietnuť."""
+    wanted = [reg.relpath for name, reg in records.archive.items() if names is None or name in names]
+    lost = [rel for rel in lost_archives(cfg, records) if rel in wanted]
+    if lost:
+        raise WikiError("%s:\n%s" % (what, "\n".join("  %s: %s" % (rel, lost_archive(rel)) for rel in lost)))
+
+
+def run(cfg, new=False):
+    """Vykoná build. Vráti zoznam zmenených súborov (cesty od koreňa). `new`: wiki práve založil `init`, archív
+    v poslednom commite patril inej."""
     records = Records(cfg)
+    missing = [(reg.relpath, missing_register(reg)) for reg in records.live.values() if not reg.exists]
+    if missing:
+        raise WikiError("nič som nezapísal, chýbajúci register nie je prázdny:\n" +
+                        "\n".join("  %s: %s" % pair for pair in missing))
+    if not new:
+        require_archives(cfg, records, "nič som nezapísal, stratený archív by nový zakryl")
     fatal = records.fatal()
     if fatal:
         raise WikiError("registre sa nedajú bezpečne prepísať, najprv oprav:\n" +
@@ -313,8 +363,10 @@ def run(cfg):
         live = dict((it["id"], it) for it in records.live[name].items)
         clash = set(it["id"] for it in records.archive[name].items if it["id"] in live and live[it["id"]] != it)
         if clash:
-            raise WikiError("ID %s je v records/ aj v archive/ (%s); jedno z nich premenuj" % (
-                ", ".join(sorted(clash)), name))
+            raise WikiError("ID %s je v records/ aj v archive/ s rôznym obsahom; ak položku znova otváraš, zmaž jej "
+                            "kópiu vo wiki/archive/%s.yaml, ak sú to dve rôzne položky, jednu premenuj" % (
+                                ", ".join(sorted(clash)), name))
+    list_pages(cfg)         # nečitateľný priečinok zastaví build skôr, než zapíše registre
     changed = set()
     for rel, text in register_steps(records):
         if write(os.path.join(cfg.root, rel), text):

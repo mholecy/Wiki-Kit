@@ -363,19 +363,43 @@ class Docs018Test(unittest.TestCase):
             self.assertIn(needle, readme.split("## Verzia 0.1.8")[0])
 
 
-class Docs019Test(unittest.TestCase):
-    """0.1.9: verzia a sekcie po audite."""
+class Docs0110Test(unittest.TestCase):
+    """0.1.10: verzia a sekcie po audite; sekcie 0.1.9 ostávajú ako história."""
+    DOCS = ("README.md", os.path.join("decisions", "K-001-wiki-v2.md"))
+
+    def section(self, rel, version):
+        text = read(os.path.join(KIT, rel))
+        self.assertIn("## Verzia %s\n" % version, text, rel)
+        return text.split("## Verzia %s\n" % version)[1].split("\n## ")[0]
 
     def test_version_and_sections(self):
-        self.assertEqual(read(os.path.join(TOOL, "VERSION")).strip(), "0.1.9")
-        self.assertIn("(kit 0.1.9)", read(os.path.join(KIT, "SCHEMA.md")).split("\n")[0])
-        for rel in ("README.md", os.path.join("decisions", "K-001-wiki-v2.md")):
-            text = read(os.path.join(KIT, rel))
-            self.assertIn("## Verzia 0.1.9", text, rel)
-            section = text.split("## Verzia 0.1.9")[1].split("\n## ")[0]
+        self.assertEqual(read(os.path.join(TOOL, "VERSION")).strip(), "0.1.10")
+        self.assertIn("(kit 0.1.10)", read(os.path.join(KIT, "SCHEMA.md")).split("\n")[0])
+        for rel in self.DOCS:
+            section = self.section(rel, "0.1.10")
+            for needle in ("guard-repo <klon> --install", "pre-push", "unscanned", "unknown-dir", "immutable",
+                           "baseline", "wiki.yaml", "kódom 2", "register", ".orig", "symlink", "archív", "ruff",
+                           "SHA"):
+                self.assertIn(needle, section, (rel, needle))
+
+    def test_sections_of_0_1_9_stay(self):
+        for rel in self.DOCS:
+            section = self.section(rel, "0.1.9")
             for needle in ("guard-repo <klon> --install", "--staged", "unknown-person", "topic-code",
                            "unreadable", "aliasy"):
                 self.assertIn(needle, section, (rel, needle))
+
+    def test_readme_names_known_limits(self):
+        limits = read(os.path.join(KIT, "README.md")).split("## Čo v0.1 nemá")[1].split("\n## ")[0]
+        for needle in ("pevnú linku", "začína `09`", "unscanned", "`outbox/`", "`CLAUDE.md`", "guard.block",
+                       "[text][značka]"):
+            self.assertIn(needle, limits)
+
+    def test_contributing_says_what_to_do_with_old_hooks(self):
+        text = read(os.path.join(KIT, "CONTRIBUTING.md"))
+        for needle in ("OWN_HOOKS", "OLD_OWN_HOOKS", "GUARD_VERSION"):
+            self.assertIn(needle, text)
+
 
 if __name__ == "__main__":
     unittest.main()

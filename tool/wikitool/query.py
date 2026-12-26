@@ -1,12 +1,13 @@
 """Príkazy na čítanie: find, tasks, questions, recent, drift, id."""
 import datetime
+import difflib
 import errno
 import fnmatch
 import os
 import re
 import unicodedata
 
-from . import schema
+from . import build, schema
 from .pages import GENERATED, list_pages, load_pages, decision_id
 from .records import Records
 from .util import WikiError, git, natural_key, plural, read
@@ -40,6 +41,8 @@ def _short_name(form):
 def _form_pattern(form, person):
     if person and _short_name(form):
         return re.escape(form[:-1]) + _SHORT_ENDINGS
+    if form[-1:].isdecimal():           # `P1` nie je `P10` ani `0.1.1` nie je `0.1.10`
+        return re.escape(form) + r"(?!\d)\w*"
     return re.escape(_stem(form)) + r"\w*"
 
 
@@ -153,6 +156,8 @@ def find(cfg, term, everything=False, files_only=False, limit=5):
             out.append("  … a %s" % plural(len(hits) - limit, "ďalší %d", "ďalšie %d", "ďalších %d"))     # riadky
     if not rows:
         out.append("nič; skús `--all` (archív, views) alebo iný tvar slova")
+        if any(word[-1].isdecimal() for word in ([term] if len(terms) == 1 else term.split())):
+            out.append("číslo na konci slova hľadám celé (`P1` nenájde `P10`); zadaj ho celé alebo ho vynechaj")
     rejected_all = []
     for word in [term] + (term.split() if len(terms) > 1 else []):
         rejected_all.extend(r for r in _rejected_hits(records, word) if r not in rejected_all)
@@ -172,19 +177,132 @@ def _has(item, field, value):
     return value in got if isinstance(got, list) else got == value
 
 
+def match_people(term, people):
+    """Slugy osôb z `people` (slug -> tvary mena), ktorým výraz zodpovedá. Presná zhoda s celým tvarom má
+    prednosť: `Nováková` je Eva Nováková, nie aj Peter Novák, ktorého priezviskom výraz len začína."""
+    exact = sorted(slug for slug, forms in people.items()
+                   if any(fold(term) == fold(form) for form in [slug] + list(forms)))
+    return exact or sorted(slug for slug, forms in people.items()
+                           if any(_same_word(term, form, True) for form in forms))
+
+
 def person_slug(records, value):
     """Slug osoby (aj tímu) podľa slugu, mena, priezviska alebo aliasu, ako `wiki find`.
 
-    Nejednoznačný tvar je chyba so zoznamom kandidátov; neznámy sa nechá, ako je (filter nič nenájde)."""
+    Nejednoznačný tvar je chyba so zoznamom kandidátov; neznámy sa nechá, ako je (filter ho odmietne)."""
     people = records.people_slugs()
     if value in people:
         return value
     aliases = records.aliases()
-    hits = sorted(slug for slug in people
-                  if fold(value) == fold(slug) or any(_same_word(value, form, True) for form in aliases.get(slug, [])))
+    hits = match_people(value, dict((slug, aliases.get(slug, [])) for slug in people))
     if len(hits) > 1:
         raise WikiError("`%s` je nejednoznačné: %s; zadaj slug" % (value, ", ".join(hits)))
     return hits[0] if hits else value
+
+
+def similar(term, known):
+    """Najviac päť názvov z `known` (názov -> jeho ďalšie tvary) podobných výrazu; diakritika nerozhoduje."""
+    names = {}
+    for ident, forms in known.items():
+        for form in [ident] + list(forms):
+            names.setdefault(fold(form), set()).add(ident)
+    close = difflib.get_close_matches(fold(term), list(names), n=5, cutoff=0.6)
+    return sorted(set(ident for name in close for ident in names[name]), key=natural_key)
+
+
+def _given(value, option):
+    value = value.strip()
+    if not value:
+        raise WikiError("`%s` má prázdnu hodnotu; zadaj ju, alebo filter vynechaj" % option)
+    return value
+
+
+def _unknown(option, value, what, known, trouble):
+    """Chyba filtra. Keď sa zdroj známych hodnôt nedal prečítať celý, netvrdí, že hodnota neexistuje."""
+    if trouble:
+        return WikiError("`%s %s` neviem overiť: %s; oprav to (`tools/wiki/wiki check`) a skús znova"
+                         % (option, value, "; ".join(trouble)))
+    close = similar(value, known)
+    return WikiError("`%s %s`: %s nepoznám%s" % (option, value, what,
+                                               "; podobné: %s" % ", ".join(close) if close else ""))
+
+
+def _register_trouble(reg, required=True):
+    """[veta], keď register chýba, nedá sa načítať alebo má chyby; inak []."""
+    if not reg.exists:
+        return ["register %s chýba" % reg.relpath] if required else []
+    if not reg.loaded:
+        return ["register %s sa nedá načítať (%s)" % (reg.relpath, "; ".join(reg.fatal) or "neznámy dôvod")]
+    count = reg.error_count()
+    return ["register %s má chyby (%d)" % (reg.relpath, count)] if count else []
+
+
+def _person_filter(records, option, value, items, fields):
+    """Slug pre filter osoby. Slug, ktorý niektorá položka naozaj má, platí, aj keď ho register ľudí nepozná."""
+    value = _given(value, option)
+    slug = person_slug(records, value)
+    if slug in records.people_slugs() or any(_has(it, field, slug) for it in items for field in fields):
+        return slug
+    trouble = _register_trouble(records.live["people"])
+    org = records.org
+    if org is not None:
+        trouble += ["%s: %s" % (org.display(rel), msg) for rel, msg in org.problems
+                    if rel in ("", "records/people.yaml")]
+    aliases = records.aliases()
+    known = dict((slug, aliases.get(slug, [])) for slug in records.people_slugs())
+    raise _unknown(option, value, "osobu", known, trouble)
+
+
+def _gate_filter(cfg, value, items):
+    value = _given(value, "--gate")
+    if value not in cfg.gate_ids and not any(_has(it, "gate", value) for it in items):
+        raise _unknown("--gate", value, "bránu (wiki/wiki.yaml)", dict((gid, []) for gid in cfg.gate_ids), [])
+    return value
+
+
+def _blocks_filter(cfg, records, value, items):
+    """Brána alebo ID, ktoré existuje. Archív sa číta, len keď ho nepozná nič živé."""
+    value = _given(value, "--blocks")
+    known = set(cfg.gate_ids)
+    for name in ("tasks", "questions"):
+        known.update(records.ids(name, archived=False))
+    if value in known or any(_has(it, "blocks", value) for it in items):
+        return value
+    known.update(ident for ident in map(decision_id, _decision_pages(cfg)) if ident)
+    if value in known:
+        return value
+    trouble = []
+    for name in ("tasks", "questions"):
+        known.update(records.ids(name))
+        trouble += _register_trouble(records.live[name]) + _register_trouble(records.archive[name], required=False)
+    if value in known:
+        return value
+    raise _unknown("--blocks", value, "bránu ani ID", dict((ident, []) for ident in known), trouble)
+
+
+def _with_archive(records, name):
+    """Živé položky a archív. Zhodnú kópiu v oboch súboroch (prerušený build) berie raz, ako `wiki build`."""
+    live = records.ids(name, archived=False)
+    return records.live[name].items + [it for it in records.archive[name].items if live.get(it["id"]) != it]
+
+
+def _closed_hint(status, closed, useless):
+    """Uzavreté položky sú v archíve: výpis bez `--all` by bez tejto vety vyzeral, že žiadne nie sú.
+    `useless`: archív už vo výpise je, alebo uzavreté položky vylúčil `--open`."""
+    if status not in closed or useless:
+        return ""
+    return "; uzavreté položky presúva `wiki build` do archívu, pridaj `--all`"
+
+
+def _notes(records, name, archived):
+    """Riadky za výpisom: ktorý z použitých registrov má chyby, a teda čo vo výpise môže chýbať."""
+    regs = [records.live[name]] + ([records.archive[name]] if archived else [])
+    out = ["pozor: %s; položky môžu chýbať alebo byť neúplné, spusti `tools/wiki/wiki check`" % line
+           for reg in regs for line in _register_trouble(reg, required=False)]
+    if name == "tasks":
+        out += ["pozor: %s; pri úlohách môžu chýbať otázky, ktoré ich držia" % line
+                for line in _register_trouble(records.live["questions"])]
+    return out
 
 
 def wanted_ids(values):
@@ -227,24 +345,24 @@ def _require_loaded(records, name, archived):
 def tasks(cfg, args):
     records = Records(cfg)
     _require_loaded(records, "tasks", args.all)
-    items = list(records.tasks)
-    if args.all:
-        items += records.archive["tasks"].items
+    items = _with_archive(records, "tasks") if args.all else list(records.tasks)
+    everyone = items
     if args.open:
         items = [t for t in items if t.get("status") not in schema.TASK_CLOSED]
     if args.status:
         items = [t for t in items if t.get("status") == args.status]
-    if args.owner:
-        owner = person_slug(records, args.owner)
+    if args.owner is not None:
+        owner = _person_filter(records, "--owner", args.owner, everyone, ("owner",))
         items = [t for t in items if t.get("owner") == owner]
-    if args.person:
-        person = person_slug(records, args.person)
+    if args.person is not None:
+        person = _person_filter(records, "--person", args.person, everyone, ("owner", "with", "waiting_on"))
         items = [t for t in items if any(_has(t, f, person) for f in ("owner", "with", "waiting_on"))]
-    if args.waiting_on:
-        waiting_on = person_slug(records, args.waiting_on)
+    if args.waiting_on is not None:
+        waiting_on = _person_filter(records, "--waiting-on", args.waiting_on, everyone, ("waiting_on",))
         items = [t for t in items if _has(t, "waiting_on", waiting_on)]
-    if args.gate:
-        items = [t for t in items if t.get("gate") == args.gate]
+    if args.gate is not None:
+        gate = _gate_filter(cfg, args.gate, everyone)
+        items = [t for t in items if t.get("gate") == gate]
     if args.priority:
         items = [t for t in items if t.get("priority") == args.priority]
     wanted = wanted_ids(args.id)
@@ -270,26 +388,31 @@ def tasks(cfg, args):
             out.append("    " + " · ".join(extra))
         if t.get("note") and (args.id or args.verbose):
             out.append("    poznámka (%s): %s" % (t.get("updated", "?"), " ".join(t["note"].split())))
-    out.append("-- %s%s" % (plural(len(items), "úloha", "úlohy", "úloh"), _missing(wanted, items)))
+    out.append("-- %s%s%s" % (plural(len(items), "úloha", "úlohy", "úloh"),
+                              _closed_hint(args.status, schema.TASK_CLOSED, args.all or args.open),
+                              _missing(wanted, items)))
+    out.extend(_notes(records, "tasks", args.all))
     return "\n".join(out)
 
 
 def questions(cfg, args):
     records = Records(cfg)
     _require_loaded(records, "questions", args.all)
-    items = list(records.questions)
-    if args.all:
-        items += records.archive["questions"].items
+    items = _with_archive(records, "questions") if args.all else list(records.questions)
+    everyone = items
     if args.open:
         items = [q for q in items if q.get("status") == "open"]
-    if args.ask:
-        ask = person_slug(records, args.ask)
+    if args.status:
+        items = [q for q in items if q.get("status") == args.status]
+    if args.ask is not None:
+        ask = _person_filter(records, "--ask", args.ask, everyone, ("ask",))
         items = [q for q in items if _has(q, "ask", ask)]
-    if args.owner:
-        owner = person_slug(records, args.owner)
+    if args.owner is not None:
+        owner = _person_filter(records, "--owner", args.owner, everyone, ("owner",))
         items = [q for q in items if q.get("owner") == owner]
-    if args.blocks:
-        items = [q for q in items if _has(q, "blocks", args.blocks)]
+    if args.blocks is not None:
+        blocks = _blocks_filter(cfg, records, args.blocks, everyone)
+        items = [q for q in items if _has(q, "blocks", blocks)]
     wanted = wanted_ids(args.id)
     if args.id:
         items = [q for q in items if q["id"] in wanted]
@@ -311,12 +434,20 @@ def questions(cfg, args):
         out.append("    " + " · ".join(extra))
         if q.get("answer"):
             out.append("    odpoveď: %s" % " ".join(q["answer"].split()))
-    out.append("-- %s%s" % (plural(len(items), "otázka", "otázky", "otázok"), _missing(wanted, items)))
+    out.append("-- %s%s%s" % (plural(len(items), "otázka", "otázky", "otázok"),
+                              _closed_hint(args.status, schema.QUESTION_CLOSED, args.all or args.open),
+                              _missing(wanted, items)))
+    out.extend(_notes(records, "questions", args.all))
     return "\n".join(out)
 
 
+def _decision_pages(cfg):
+    return [rel for rel in list_pages(cfg) if rel.startswith("wiki/decisions/")]
+
+
 def next_id(cfg, prefix):
-    """Ďalšie voľné ID: Q (otázky), D (rozhodnutia), iný prefix = úlohy s tým prefixom."""
+    """Ďalšie voľné ID: Q (otázky), D (rozhodnutia), iný prefix = úlohy s tým prefixom. Prefix, ktorý už
+    úlohy majú, sa použije bez ohľadu na veľkosť písmen: `wiki id p` nezačne vedľa P1 nový rad p1."""
     if not re.match(r"^[A-Za-z][A-Za-z-]*$", prefix):
         raise WikiError("prefix ID sú písmená, napr. `wiki id Q`, `wiki id D` alebo `wiki id P` pre úlohy P1, P2, …")
     prefix = prefix.rstrip("-")
@@ -325,21 +456,23 @@ def next_id(cfg, prefix):
     if prefix == "Q":
         records = Records(cfg)
         _require_loaded(records, "questions", True)     # rozbitý register nie je prázdny: Q-001 by bolo zlé
+        build.require_archives(cfg, records, "voľné ID neviem určiť", ("questions",))
         used = [int(i[2:]) for i in records.ids("questions") if schema.QUESTION_ID_RE.match(i)]
         return "Q-%03d" % (max(used or [0]) + 1)
     if prefix == "D":
-        used = [int(decision_id(rel)[2:]) for rel in list_pages(cfg)
-                if rel.startswith("wiki/decisions/") and decision_id(rel)]
+        used = [int(decision_id(rel)[2:]) for rel in _decision_pages(cfg) if decision_id(rel)]
         return "D-%03d" % (max(used or [0]) + 1)
-    pattern = re.compile(r"^%s(-?)(\d+)$" % re.escape(prefix))
+    pattern = re.compile(r"^(%s)(-?)(\d+)$" % re.escape(prefix), re.I)
     records = Records(cfg)
     _require_loaded(records, "tasks", True)
+    build.require_archives(cfg, records, "voľné ID neviem určiť", ("tasks",))
     hits = [pattern.match(i) for i in records.ids("tasks")]
     hits = [m for m in hits if m]
     if not hits:
         return "%s1" % prefix
-    top = max(hits, key=lambda m: int(m.group(2)))
-    return "%s%s%0*d" % (prefix, top.group(1), len(top.group(2)), int(top.group(2)) + 1)
+    top = max(hits, key=lambda m: int(m.group(3)))
+    used = prefix if any(m.group(1) == prefix for m in hits) else top.group(1)
+    return "%s%s%0*d" % (used, top.group(2), len(top.group(3)), int(top.group(3)) + 1)
 
 
 def recent(cfg, count=15, include_work=False):
@@ -404,7 +537,15 @@ def _code_spec(spec):
 
 def drift(cfg):
     """Vráti (text, kód): 0 bez driftu, 1 drift, 2 nedá sa overiť."""
-    topics = [p for p in load_pages(cfg) if p.section == "topics" and p.meta.get("code") is not None]
+    pages = [p for p in load_pages(cfg) if p.section == "topics"]
+    # Z chybnej hlavičky sa nedá zistiť ani to, či téma `code` má.
+    broken = "".join("\nNEOVERENÉ %s: %s" % (p.relpath, "; ".join(p.meta_problems))
+                     for p in sorted(pages, key=lambda p: p.relpath) if p.meta_problems)
+    text, code = _drift_topics(cfg, [p for p in pages if not p.meta_problems and p.meta.get("code") is not None])
+    return text + broken, max(code, 2 if broken else 0)
+
+
+def _drift_topics(cfg, topics):
     if not topics:
         return "žiadna téma nemá v hlavičke `code`", 0
     if not cfg.repo:

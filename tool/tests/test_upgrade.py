@@ -428,7 +428,8 @@ class UpgradeKit018Test(Base):
     def test_check_compares_versions_like_upgrade(self):
         """Recenzia 1, N4: `check` porovnáva verzie tou istou funkciou ako `upgrade`; verziu, ktorá nie je
         z čísel, neporovnáva ani jeden (predtým `check` bral `0-dev` ako 0 a hlásil `kit-behind`)."""
-        for kit_version, behind in (("9.0.0", True), ("0.1.10", True), ("9.0.0-dev", False), ("?", False)):
+        for kit_version, behind in (("9.0.0", True), ("0.1.100", True), ("0.1.9", False),
+                                    ("9.0.0-dev", False), ("?", False)):
             kit = kit_copy(self, "kit-%s" % kit_version.replace("?", "x"), kit_version)
             text = re.sub(r"(?m)^kit:.*$", 'kit: "%s"' % kit, read(self.path("wiki/wiki.yaml")))
             write(self.path("wiki/wiki.yaml"), text)
