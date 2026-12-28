@@ -219,6 +219,8 @@ def install_skills(kit, target, keep=False, skipped=None):
                     elif skipped is not None:
                         skipped.append(os.path.relpath(out + ".kit", target))
                 continue
+            if not os.path.islink(out) and _same_bytes(out, new):
+                continue        # nič sa nemení, preto nevadí ani priečinok chránený pred zápisom
             if not os.path.isdir(os.path.dirname(out)):
                 os.makedirs(os.path.dirname(out))
             if os.path.islink(out):
@@ -697,15 +699,7 @@ def adopt_wiki(kit, target, name, repo=None, email=None):
     derived = None if email else _git_email(target)
     _check_email(derived, derived=True)
     values = _values(kit, target, name, repo, email or derived)
-    src = os.path.join(kit, "template")
-    files = []
-    for folder, dirs, names in os.walk(src):
-        dirs.sort()
-        for file_name in sorted(names):
-            if file_name != ".DS_Store":
-                rel = os.path.relpath(os.path.join(folder, file_name), src).replace(os.sep, "/")
-                files.append((".gitignore" if rel == "gitignore" else rel,
-                              _render(read(os.path.join(folder, file_name)), values)))
+    files = [(rel.replace(os.sep, "/"), _render(read(path), values)) for path, rel in _template_files(kit)]
     files.append(("wiki/SCHEMA.md", read(os.path.join(kit, "SCHEMA.md"))))
     files.sort(key=lambda pair: pair[0] == "wiki/wiki.yaml")        # značka prevzatia ide posledná
 
@@ -988,7 +982,13 @@ def _finish_in_new_tool(root, kit, target):
     if res.returncode != 0:
         raise WikiError("nový nástroj je skopírovaný, ale zvyšok upgradu zlyhal; spusti `tools/wiki/wiki upgrade` "
                         "znova:\n%s" % "\n".join("  " + line for line in lines))
-    return lines
+    notes = []
+    for line in lines:          # odsadený riadok (príkaz) patrí k vete nad ním, inak by pred ním bola odrážka
+        if notes and line.startswith(" "):
+            notes[-1] += "\n" + line
+        else:
+            notes.append(line)
+    return notes
 
 
 def _finish(cfg, kit):

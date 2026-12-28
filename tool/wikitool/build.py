@@ -8,7 +8,7 @@ import os
 
 from . import schema
 from .pages import _code_spans, decision_id, list_pages, load_pages
-from .records import Records
+from .records import NOT_A_FILE, Records
 from .util import WikiError, git, natural_key, plural, unreadable_reason, write, words
 
 MARK = "<!-- GENEROVANÉ príkazom `wiki build`. Neupravuj ručne: zmeň records/, decisions/ alebo wiki.yaml. -->"
@@ -319,13 +319,14 @@ def missing_register(reg):
                 "s obsahom `[]`" % reg.relpath)
     except OSError as exc:
         return unreadable_reason(exc)
-    return "na mieste registra nie je súbor"
+    return NOT_A_FILE
 
 
-def lost_archives(cfg, records):
+def lost_archives(cfg, records, names=None):
     """Cesty archívov registrov, ktoré sú v poslednom commite, ale na disku chýbajú. Archív, ktorý ešte nevznikol,
-    ani projekt bez gitu nevadí."""
-    gone = [reg.relpath for reg in records.archive.values() if not os.path.lexists(reg.path)]
+    ani projekt bez gitu nevadí. `names`: len tieto registre. Archívy nenačíta."""
+    rels = [records.archive.relpath(name) for name in (records.archive if names is None else names)]
+    gone = [rel for rel in rels if not os.path.lexists(os.path.join(cfg.root, rel))]
     if not gone:
         return []
     try:
@@ -342,17 +343,16 @@ def lost_archive(rel):
 
 
 def require_archives(cfg, records, what, names=None):
-    """Bez strateného archívu by build založil nový a stratu zakryl a `id` by dal použité ID druhýkrát: odmietnuť."""
-    wanted = [reg.relpath for name, reg in records.archive.items() if names is None or name in names]
-    lost = [rel for rel in lost_archives(cfg, records) if rel in wanted]
+    """Bez strateného archívu by build založil nový a stratu zakryl, `id` by dal použité ID druhýkrát a výpis
+    s `--all` by tvrdil, že položka neexistuje: odmietnuť."""
+    lost = lost_archives(cfg, records, names)
     if lost:
         raise WikiError("%s:\n%s" % (what, "\n".join("  %s: %s" % (rel, lost_archive(rel)) for rel in lost)))
 
 
-def run(cfg, new=False):
-    """Vykoná build. Vráti zoznam zmenených súborov (cesty od koreňa). `new`: wiki práve založil `init`, archív
-    v poslednom commite patril inej."""
-    records = Records(cfg)
+def require_buildable(cfg, records, new=False):
+    """WikiError s dôvodom, keď by build nemal nič zapísať. Pýta sa aj `check`, aby neradil build, ktorý
+    odmietne. `new`: wiki práve založil `init`, archív v poslednom commite patril inej."""
     missing = [(reg.relpath, missing_register(reg)) for reg in records.live.values() if not reg.exists]
     if missing:
         raise WikiError("nič som nezapísal, chýbajúci register nie je prázdny:\n" +
@@ -372,6 +372,12 @@ def run(cfg, new=False):
                             "kópiu vo wiki/archive/%s.yaml, ak sú to dve rôzne položky, jednu premenuj" % (
                                 ", ".join(sorted(clash)), name))
     list_pages(cfg)         # nečitateľný priečinok zastaví build skôr, než zapíše registre
+
+
+def run(cfg, new=False):
+    """Vykoná build. Vráti zoznam zmenených súborov (cesty od koreňa). `new` ako v `require_buildable`."""
+    records = Records(cfg)
+    require_buildable(cfg, records, new)
     changed = set()
     for rel, text in register_steps(records):
         if write(os.path.join(cfg.root, rel), text):

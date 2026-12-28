@@ -118,6 +118,15 @@ Audit pred zverejnením kitu (testy, koncept, chyby a výkon, pripravenosť repa
 - **Bez nových závislostí.** PyYAML ostáva pribalený (`tool/vendor`), Python 3.9 ostáva minimum; CI beží na Linuxe a macOS s 3.9 a 3.12.
 - **Testy** sú rozdelené podľa oblastí so spoločným `support.py`; staršie kity (0.1.5–0.1.7) sú fixtures namiesto `git archive`, takže testy nezávisia od histórie repa. Kontraktové testy overujú, že dokumentované príkazy, prepínače a kódy nálezov existujú.
 
+## Verzia 0.1.12
+Architektonická review nad 0.1.11 a opravy chýb, ktoré našla. Rozhodnutia:
+- **Veľké refaktory sa nerobia.** Päť kandidátov dostalo nezávislý verdikt a každý skončil malým rezom: pravidlá sa medzi príkazmi líšia zámerne a spoločný modul by mal toľko prepínačov, koľko ušetrí riadkov. Dôvody a čo by verdikt zmenilo, sú v `BACKLOG.md`.
+- **Či sa dá spustiť `build`, vie jedna funkcia** (`require_buildable`); pýta sa jej `build` aj `check`. `check` predtým radil build, ktorý odmietol. Nález ostáva chybou, mení sa len rada, inak by hook commit pustil.
+- **`tasks --all` a `questions --all` nad strateným archívom odmietnu** (kód 2) ako `id`: „0 úloh“ by klamalo. Archív, ktorý ešte nevznikol, je v poriadku. V `check` ostáva strata upozornením. `find --all` len upozorní, zvyšok wiki prehľadal.
+- **Org vrstva má tie isté prípony ako projekt** z jedného miesta (`sensitive.scannable`); vlastný zoznam zaostal, keď sa v 0.1.10 rozšíril projektový. `unscanned` za ňu je samostatné upozornenie s vlastným kódom, nie `org`: PDF v org vrstve nemá pripomínať hook pri každom commite.
+- **`guard.trailers` sú vzory pre grep** a hook wiki sa im prispôsobuje: triedy POSIX preloží a hľadá po riadkoch. Neznáma či neuzavretá trieda, trieda na kraji rozsahu, trieda mimo zátvorky a lomka ako v Pythone (`[\s]`) sú chyba konfigurácie, nie vzor, ktorý nikdy neplatí alebo ho hook a stráž čítajú inak.
+- **`org-duplicate` porovnáva celé mená a aliasy bez diakritiky, nie priezviská.** Dvaja Novákovci nie sú jedna osoba.
+
 ## Verzia 0.1.11
 Opravy z prvého behu CI a z prvého upgradu projektov na 0.1.10. Rozhodnutia:
 - **V kóde sa zátvorky neoznačujú.** Lomka pred `[` má zabrániť odkazu z textu otázky či nadpisu; v kóde (`` `errors[].input` ``) odkaz nevznikne a lomka by sa zobrazila. Čo je kód, určuje tá istá funkcia ako pri kontrole odkazov.

@@ -334,6 +334,9 @@ def validate_fields(fields, data):
     return out, problems
 
 
+NOT_A_FILE = "na mieste registra nie je súbor"
+
+
 class Register(object):
     """Jeden súbor registra."""
 
@@ -346,8 +349,8 @@ class Register(object):
         self.exists = os.path.isfile(path)
         self.header = []
         self.items = []          # normalizované položky
-        self.fatal = []          # chyby, pri ktorých sa súbor nesmie prepísať
-        self.problems = []       # (id alebo None, veta)
+        self.fatal = []          # chyby súboru alebo celej položky; ani s `problems` sa súbor nesmie prepísať
+        self.problems = []       # (id, veta) o poli položky; každá chyba je len v jednom z oboch zoznamov
         self.cut = []            # (riadok, kľúč, hodnota) odrezané mriežkou
         self.loaded = False      # súbor sa prečítal ako zoznam položiek (aj keď niektoré majú chybu)
         self._data = None        # čo YAML načítal zo súboru, pred normalizáciou
@@ -405,9 +408,6 @@ class Register(object):
                 continue
             seen.add(label)
             problems.extend(self._extra(item))
-            if any(p.startswith("neznáme pole") for p in problems):
-                # neznáme pole by kanonický zápis zahodil
-                self.fatal.extend("%s: %s" % (label, p) for p in problems if p.startswith("neznáme pole"))
             for problem in problems:
                 self.problems.append((label, problem))
             item.setdefault(self.key, label)
@@ -441,8 +441,8 @@ class Register(object):
                                   % lines[number].strip()[:60])
 
     def error_count(self):
-        """Počet chýb v súbore; chyba poľa, ktorá je aj medzi `fatal`, sa počíta raz."""
-        return len(set(self.fatal) | set("%s: %s" % pair for pair in self.problems))
+        """Počet chýb v súbore, toľko ich vypíše `wiki check`."""
+        return len(self.fatal) + len(self.problems)
 
     def closed(self, item):
         rule = self.spec.get("closed")
@@ -544,12 +544,20 @@ class _Archive(collections.abc.Mapping):
         self._root = cfg.root
         self._loaded = {}
 
+    @staticmethod
+    def relpath(name):
+        """Cesta archívu od koreňa; súbor sa nečíta."""
+        return "wiki/archive/%s.yaml" % name
+
     def __getitem__(self, name):
         if name not in schema.ARCHIVED:
             raise KeyError(name)
         if name not in self._loaded:
-            rel = "wiki/archive/%s.yaml" % name
-            self._loaded[name] = Register(name, os.path.join(self._root, rel), rel)
+            rel = self.relpath(name)
+            reg = self._loaded[name] = Register(name, os.path.join(self._root, rel), rel)
+            if not reg.exists and os.path.lexists(reg.path):        # archív, ktorý ešte nevznikol, nevadí
+                reg.loaded = False
+                reg.fatal.append(NOT_A_FILE)
         return self._loaded[name]
 
     def __contains__(self, name):       # predvolené `in` by register načítalo
@@ -592,8 +600,7 @@ class Records(object):
         out = []
         for reg in self.all_registers():
             out.extend((reg.relpath, msg) for msg in reg.fatal)
-            known = set(reg.fatal)
-            out.extend((reg.relpath, "%s: %s" % pair) for pair in reg.problems if "%s: %s" % pair not in known)
+            out.extend((reg.relpath, "%s: %s" % pair) for pair in reg.problems)
         return out
 
     def ids(self, name, archived=True):
@@ -658,14 +665,14 @@ class Records(object):
         for it in reg.items:
             slug = it.get(reg.key)
             if slug in out:
-                out[slug] += [f for f in _person_forms(it) if f and f not in out[slug]]
+                out[slug] += [f for f in person_forms(it) if f and f not in out[slug]]
         return out
 
     def aliases(self):
         """slug/pojem -> zoznam tvarov, podľa ktorých hľadá `wiki find`; aj ľudia a systémy z org vrstvy."""
         out = {}
         for it in self.live["people"].items + self.org_items("people"):
-            forms = _person_forms(it)
+            forms = person_forms(it)
             out[it["slug"]] = out.get(it["slug"], []) + [f for f in forms if f not in out.get(it["slug"], [])]
         for it in self.live["systems"].items + self.org_items("systems"):
             forms = [it.get("name", ""), it["slug"]] + it.get("aliases", [])
@@ -675,7 +682,7 @@ class Records(object):
         return dict((k, [a for a in v if a]) for k, v in out.items())
 
 
-def _person_forms(it):
+def person_forms(it):
     """Meno, aliasy a priezvisko osoby. Priezvisko áno, krstné meno nie: zdieľa ho priveľa ľudí;
     kto sa volá krstným menom, má ho v aliases."""
     name = it.get("name", "") if isinstance(it.get("name"), str) else ""

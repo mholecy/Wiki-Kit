@@ -116,7 +116,7 @@ def find(cfg, term, everything=False, files_only=False, limit=5):
             skipped.append(rel + "/")
     for folder, dirs, files in os.walk(cfg.wiki, onerror=unreadable):
         dirs.sort()
-        for name in sorted(files):
+        for name in sorted(files + [name for name in dirs if name.endswith(".yaml")]):     # register nie je priečinok
             if name.endswith((".md", ".yaml")):
                 paths.append(os.path.relpath(os.path.join(folder, name), cfg.root).replace(os.sep, "/"))
     for rel in paths:
@@ -164,10 +164,24 @@ def find(cfg, term, everything=False, files_only=False, limit=5):
     for rejected in rejected_all:
         out.append("pozor: osobu `%s` z org vrstvy som nepoužil, jej položka tam má chybu (pozri `tools/wiki/wiki "
                    "check`); jej meno a aliasy som nehľadal" % rejected)
+    out.extend("pozor: %s; mená a aliasy odtiaľ som nehľadal" % line for line in _alias_trouble(records))
+    if everything:
+        out.extend("pozor: %s: %s" % (rel, build.lost_archive(rel)) for rel in build.lost_archives(cfg, records))
     if skipped:
         out.append("preskočil som, čo sa nedá prečítať (priečinok bez práva čítania, súbor, ktorý nie je UTF-8 "
                    "text): %s (`wiki check` súbory vypíše)" % ", ".join(skipped))
     return "\n".join(out)
+
+
+def _alias_trouble(records):
+    """[veta] o registroch projektu a org vrstvy, z ktorých `find` nemá žiadne tvary: chýbajú alebo sa nenačítali."""
+    regs = [records.live[name] for name in ("people", "systems", "glossary")]
+    out = [line for reg in regs if not (reg.exists and reg.loaded) for line in _register_trouble(reg)]
+    org = records.org
+    if org is not None:
+        unusable = [""] + ["records/%s.yaml" % name for name, loaded in org.loaded.items() if not loaded]
+        out += ["%s: %s" % (org.display(rel), msg) for rel, msg in org.problems if rel in unusable]
+    return out
 
 
 def _has(item, field, value):
@@ -229,10 +243,10 @@ def _unknown(option, value, what, known, trouble):
 
 def _register_trouble(reg, required=True):
     """[veta], keď register chýba, nedá sa načítať alebo má chyby; inak []."""
-    if not reg.exists:
-        return ["register %s chýba" % reg.relpath] if required else []
     if not reg.loaded:
         return ["register %s sa nedá načítať (%s)" % (reg.relpath, "; ".join(reg.fatal) or "neznámy dôvod")]
+    if not reg.exists:
+        return ["register %s chýba" % reg.relpath] if required else []
     count = reg.error_count()
     return ["register %s má chyby (%d)" % (reg.relpath, count)] if count else []
 
@@ -277,6 +291,7 @@ def _blocks_filter(cfg, records, value, items):
         trouble += _register_trouble(records.live[name]) + _register_trouble(records.archive[name], required=False)
     if value in known:
         return value
+    trouble += ["%s: %s" % (rel, build.lost_archive(rel)) for rel in build.lost_archives(cfg, records)]
     raise _unknown("--blocks", value, "bránu ani ID", dict((ident, []) for ident in known), trouble)
 
 
@@ -316,18 +331,20 @@ def wanted_ids(values):
     return out
 
 
-def _missing(wanted, items):
+def _missing(wanted, items, archived):
     found = set(it["id"] for it in items)
     missing = [i for i in wanted if i not in found]
     if not missing:
         return ""
-    return ("; bez výsledku: %s (neexistuje, je v archíve — skús --all — alebo ho vylúčil filter)"
-            % ", ".join(sorted(set(missing), key=natural_key)))
+    where = "neexistuje" if archived else "neexistuje, je v archíve — skús --all —"
+    return "; bez výsledku: %s (%s alebo ho vylúčil filter)" % (
+        ", ".join(sorted(set(missing), key=natural_key)), where)
 
 
-def _require_loaded(records, name, archived):
+def _require_loaded(cfg, records, name, archived, what="výpis by bol neúplný"):
     """Register, ktorý chýba alebo sa nedá načítať, nie je prázdny zoznam: výpis by klamal, preto chyba (kód 2).
-    Archív chýbať smie: vzniká až pri prvej uzavretej položke."""
+    Archív chýbať smie, len keď ešte nevznikol (vzniká až pri prvej uzavretej položke). `what`: dôsledok straty
+    archívu, ktorý je v poslednom commite."""
     live = records.live[name]
     if not live.exists:
         folder = os.path.dirname(live.path)
@@ -340,11 +357,13 @@ def _require_loaded(records, name, archived):
         if not reg.loaded:
             raise WikiError("register %s sa nedá načítať (%s); výpis by bol neúplný, spusti `tools/wiki/wiki check`"
                             % (reg.relpath, "; ".join(reg.fatal) or "neznámy dôvod"))
+    if archived:
+        build.require_archives(cfg, records, what, (name,))
 
 
 def tasks(cfg, args):
     records = Records(cfg)
-    _require_loaded(records, "tasks", args.all)
+    _require_loaded(cfg, records, "tasks", args.all)
     items = _with_archive(records, "tasks") if args.all else list(records.tasks)
     everyone = items
     if args.open:
@@ -390,14 +409,14 @@ def tasks(cfg, args):
             out.append("    poznámka (%s): %s" % (t.get("updated", "?"), " ".join(t["note"].split())))
     out.append("-- %s%s%s" % (plural(len(items), "úloha", "úlohy", "úloh"),
                               _closed_hint(args.status, schema.TASK_CLOSED, args.all or args.open),
-                              _missing(wanted, items)))
+                              _missing(wanted, items, args.all)))
     out.extend(_notes(records, "tasks", args.all))
     return "\n".join(out)
 
 
 def questions(cfg, args):
     records = Records(cfg)
-    _require_loaded(records, "questions", args.all)
+    _require_loaded(cfg, records, "questions", args.all)
     items = _with_archive(records, "questions") if args.all else list(records.questions)
     everyone = items
     if args.open:
@@ -436,7 +455,7 @@ def questions(cfg, args):
             out.append("    odpoveď: %s" % " ".join(q["answer"].split()))
     out.append("-- %s%s%s" % (plural(len(items), "otázka", "otázky", "otázok"),
                               _closed_hint(args.status, schema.QUESTION_CLOSED, args.all or args.open),
-                              _missing(wanted, items)))
+                              _missing(wanted, items, args.all)))
     out.extend(_notes(records, "questions", args.all))
     return "\n".join(out)
 
@@ -455,8 +474,8 @@ def next_id(cfg, prefix):
         prefix = prefix.upper()
     if prefix == "Q":
         records = Records(cfg)
-        _require_loaded(records, "questions", True)     # rozbitý register nie je prázdny: Q-001 by bolo zlé
-        build.require_archives(cfg, records, "voľné ID neviem určiť", ("questions",))
+        # rozbitý register nie je prázdny: Q-001 by bolo zlé
+        _require_loaded(cfg, records, "questions", True, "voľné ID neviem určiť")
         used = [int(i[2:]) for i in records.ids("questions") if schema.QUESTION_ID_RE.match(i)]
         return "Q-%03d" % (max(used or [0]) + 1)
     if prefix == "D":
@@ -464,8 +483,7 @@ def next_id(cfg, prefix):
         return "D-%03d" % (max(used or [0]) + 1)
     pattern = re.compile(r"^(%s)(-?)(\d+)$" % re.escape(prefix), re.I)
     records = Records(cfg)
-    _require_loaded(records, "tasks", True)
-    build.require_archives(cfg, records, "voľné ID neviem určiť", ("tasks",))
+    _require_loaded(cfg, records, "tasks", True, "voľné ID neviem určiť")
     hits = [pattern.match(i) for i in records.ids("tasks")]
     hits = [m for m in hits if m]
     if not hits:

@@ -22,5 +22,6 @@ limits: {}
 
 # Stráž vnoreného repa (`wiki guard-repo`). Prázdne = predvolené vzory.
 # Kľúče: email, block (zoznam regexov, blokujú), warn (len upozornia), trailers.
+# Vzory sú ERE ako pre `grep -E`: v hranatej zátvorke `[[:space:]]`, nie `[\s]`.
 # `trailers: []` vypne predvolené vzory AI atribúcie (Co-Authored-By a pod.); bez kľúča platia.
 guard: {}

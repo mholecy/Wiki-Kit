@@ -18,7 +18,7 @@ import yaml  # noqa: E402
 from wikitool import config, hooks, scaffold  # noqa: E402
 from wikitool.util import WikiError, read, write  # noqa: E402
 
-BAD_ERE = "[[:nope:]]"      # Python `re` ho prijme, grep (GNU, BSD, ugrep) ho odmietne kódom 2
+BAD_ERE = "[[.nope.]]"      # Python `re` ho prijme, grep (GNU, BSD, ugrep) ho odmietne kódom 2
 
 
 class GuardFailClosedTest(CloneBase):
@@ -178,6 +178,51 @@ class GuardConfigTest(CloneBase):
     def test_check_reports_config_error(self):
         self.set_guard("{block: [1]}")
         self.assertIn("config", self.codes("error"))
+
+    def test_own_commit_msg_hook_knows_posix_classes(self):
+        """0.1.12, B-7: vzor s `[[:space:]]` platil v stráži (grep), hook wiki (Python) ho potichu neuplatnil."""
+        for pattern, bad, good in (("Made-by[[:space:]]*:", "Made-by :", "Made-by-x:"),
+                                   ("bot[^[:alnum:]_]x", "bot-x", "bot1x"),
+                                   ("v[[:digit:][:punct:]]z", "v]z", "vaz")):
+            self.set_guard("{trailers: ['%s']}" % pattern)
+            cfg = config.load(self.root)
+            self.assertEqual(len(hooks.check_commit_message(cfg, "update: x\n\n%s\n" % bad)), 1, pattern)
+            self.assertEqual(hooks.check_commit_message(cfg, "update: x\n\n%s\n" % good), [], pattern)
+
+    def test_own_commit_msg_hook_agrees_with_grep(self):
+        """0.1.12, B-7: hook wiki nájde to isté ako `grep -i -E` v stráži: triedy, diakritika, kotvy, po riadkoch."""
+        env = dict(os.environ, LC_ALL="C.UTF-8" if sys.platform.startswith("linux") else "en_US.UTF-8")
+        for pattern, line in (("bot[[:print:]]x", "bot-x"), ("a[[:graph:]]b", "a b"), ("a[[:cntrl:]]b", "a\tb"),
+                              ("^[[:alpha:]]+$", "Čaj"), ("a[^[:alpha:]]b", "ačb"), ("a[[:alnum:]_]b", "ažb"),
+                              ("^Made-by", "Made-by: bot"), ("bot$", "Made-by: bot"), ("^bot", "Made-by: bot"),
+                              ("koniec[[:space:]]*zaciatok", "koniec\nzaciatok"), ("x[[:upper:]]x", "xax"),
+                              ("^[[:graph:]] bot", "🤖 bot"), ("^[[:print:]]{2}bot", "🤖 bot"), ("^[^[:alnum:]] b", "🤖 b"),
+                              ("a[-[:space:]]b", "a-b"), ("a[[:space:]-]b", "a-b"), ("a[]_[:digit:]]b", "a]b"),
+                              (r"a\[:space:]b", "a[:space:]b"), ("a[^]]b", "a]b"), (r"a[\[:space:]]b", "a\\b"),
+                              (r"a[\.]b", "a\\b"), ("a[:[]b", "a[b"), (r"a[x\\]b", "a\\b"), (r"a[^\\s]b", "asb")):
+            self.set_guard("{trailers: ['%s']}" % pattern)
+            grep = subprocess.run(["grep", "-a", "-i", "-E", "-e", pattern], input=(line + "\n").encode("utf-8"),
+                                  env=env, stdout=subprocess.PIPE).returncode
+            found = hooks.check_commit_message(config.load(self.root), "update: x\n\n%s\n" % line)
+            self.assertEqual(len(found), 1 - grep, (pattern, line, found))
+
+    def test_own_commit_msg_hook_sees_no_line_after_the_last(self):
+        """Správa končí novým riadkom, prázdny riadok za ním grep v stráži nevidí."""
+        self.set_guard("{trailers: ['^$']}")
+        cfg = config.load(self.root)
+        self.assertEqual(hooks.check_commit_message(cfg, "update: x\n"), [])
+        self.assertEqual(len(hooks.check_commit_message(cfg, "update: x\n\ntelo\n")), 1)
+
+    def test_trailers_that_python_cannot_use_are_config_errors(self):
+        """Vzor, ktorý hook wiki nevie použiť, ohlási `check` aj hook vetou, nie tracebackom ani tichom."""
+        for pattern in ("a[[:space:]-z]b", "[%-[:space:]]", "[%-[:alpha:]]", "a[[:nope:]]b", "a[[:^space:]]b", "a[[:space :]]b",
+                        "a[a-z-[:digit:]]b", "a[:space:]b", "a[[:space:]*b", "a[[:space]b", "a[x[:]b",
+                        r"Generated[\s]+by", r"[\w.-]+@x", r"\[[^\]]*\]", r"a[\\\d]b", r"Co-Authored[ \-_]By", r"a[\-a-z]b"):
+            self.assertGuardRefused("{trailers: ['%s']}" % pattern, "guard.trailers")
+            write(self.path("msg"), "update: x\n")
+            code, out = self.wiki("hook", "commit-msg", self.path("msg"))
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("guard.trailers", out)
 
     def test_own_commit_msg_hook_fails_closed_on_bad_trailers(self):
         self.set_guard("{trailers: ['x(']}")

@@ -8,7 +8,7 @@ from . import config, schema
 from .org import Org
 from .pages import Page, decision_id, list_pages
 from .query import match_people, similar
-from .records import Records
+from .records import Records, person_forms
 from .util import WikiError, natural_key, plural
 
 GROUPS = ("Dlží", "Čaká sa naňho", "Spolupracuje", "Zháňa odpoveď", "Rozhoduje")
@@ -50,10 +50,8 @@ def _people(org, loaded):
     sources += [recs.live["people"].items for _name, _cfg, recs, _decisions in loaded]
     for items in sources:
         for it in items:
-            name = it.get("name", "")
-            surname = name.split()[-1:] if it.get("kind") == "person" and len(name.split()) > 1 else []
-            slug_forms = out.setdefault(it["slug"], (name, []))[1]
-            slug_forms.extend(f for f in [name] + it.get("aliases", []) + surname if f and f not in slug_forms)
+            forms = out.setdefault(it["slug"], (it.get("name", ""), []))[1]
+            forms.extend(f for f in person_forms(it) if f and f not in forms)
     return out
 
 
@@ -119,9 +117,11 @@ def run(cfg, term, org_path=None, verbose=False, today=None):
             continue
         notes.extend("poznámka: %s: %s" % (name, remark) for remark in remarks)
         people_reg = recs.live["people"]
-        if people_reg.exists and not people_reg.loaded:         # mená a aliasy odtiaľ by chýbali potichu
-            line = ("%s: register %s sa nedá načítať (%s); ľudí z neho nepoznám, spusti tam `wiki check`"
-                    % (name, people_reg.relpath, "; ".join(people_reg.fatal) or "neznámy dôvod"))
+        if not (people_reg.exists and people_reg.loaded):       # mená a aliasy odtiaľ by chýbali potichu
+            why = ("sa nedá načítať (%s)" % ("; ".join(people_reg.fatal) or "neznámy dôvod") if people_reg.exists
+                   else "chýba")
+            line = ("%s: register %s %s; ľudí z neho nepoznám, spusti tam `wiki check`"
+                    % (name, people_reg.relpath, why))
             notes.append("poznámka: %s" % line)
             trouble.append(line)
         try:

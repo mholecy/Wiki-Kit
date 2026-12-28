@@ -382,6 +382,76 @@ class OrgCheckTest(OrgBase):
         code, out = self.wiki("check")
         self.assertEqual(code, 0, out)
 
+    def put_org(self, rel, data):
+        path = os.path.join(self.org, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def test_org_files_are_scanned_like_project_files(self):
+        """0.1.12, B-1: org vrstva mala vlastný, užší zoznam prípon; `.csv` ani `A.MD` nik neprehľadal."""
+        self.build()
+        self.make_org()
+        for rel in ("records/kontakty.csv", "policies/A.MD", "policies/mail.eml"):
+            path = self.put_org(rel, b"\nTel: 0905 123 456, someone@client.example.org\n")
+            found = self.org_findings()
+            self.assertEqual([f.path for f in found], [path, path], rel)
+            self.assertEqual({f.level for f in found}, {"warning"})
+            self.assertEqual(sorted(f.detail.split()[0] for f in found), ["email", "phone"])
+            os.remove(path)
+
+    def test_org_file_in_other_encoding_is_scanned_and_reported(self):
+        """0.1.12, B-1: export z Excelu (cp1250, UTF-16) je upozornenie, ale nález v ňom sa nestratí."""
+        self.build()
+        self.make_org()
+        text = "Kráľ;someone@client.example.org\n"
+        for data in (text.encode("cp1250"), text.encode("utf-16")):
+            self.put_org("records/kontakty.csv", data)
+            found = self.org_findings()
+            self.assertEqual(sorted(f.detail.split()[0] for f in found), ["email", "unreadable"])
+            self.assertNotIn("nekontroloval", " ".join(f.msg for f in found))
+
+    def test_org_files_that_cannot_be_scanned_are_counted(self):
+        """0.1.12, B-1: jedno upozornenie `unscanned` za org vrstvu, aj keď leží v skrytom priečinku."""
+        self.build()
+        self.make_org()
+        hidden = os.path.join(self.tmp, ".skryta")
+        os.rename(self.org, hidden)
+        write(self.path("wiki/wiki.yaml"), read(self.path("wiki/wiki.yaml")).replace(json_str(self.org),
+                                                                                    json_str(hidden)))
+        self.org = hidden
+        self.put_org("policies/.gitkeep", b"")
+        self.put_org("policies/.cache/obrazok.png", b"x")
+        self.assertEqual([f for f in self.findings() if f.code == "unscanned"], [])
+        self.put_org("policies/smernica.pdf", b"%PDF")
+        self.put_org("policies/mail.eml", b"Subject: x\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n"
+                     b"--b\nContent-Type: application/pdf\nContent-Disposition: attachment; filename=a.pdf\n"
+                     b"Content-Transfer-Encoding: base64\n\nJVBERg==\n--b--\n")
+        os.makedirs(os.path.join(self.tmp, "inde"))
+        os.symlink(os.path.join(self.tmp, "inde"), os.path.join(hidden, "policies", "odkaz"))
+        found = [f for f in self.findings() if f.code == "unscanned"]
+        self.assertEqual([(f.level, f.path) for f in found], [("warning", hidden)])
+        for needle in ("3 súboroch", ".pdf: 1", "príloha .pdf: 1", "symlink na priečinok: 1", "org vrstv"):
+            self.assertIn(needle, found[0].msg)
+        self.assertEqual(self.org_findings(), [])           # riadok hooku o org vrstve sa kvôli PDF nevypíše
+        self.assertEqual(self.wiki("check")[0], 0)
+
+    def test_org_duplicate_ignores_diacritics_like_agenda(self):
+        """0.1.12, B-6: `Peťo` a `Peto` sú pre agendu to isté meno, preto aj pre `org-duplicate`."""
+        self.make_org()
+        write(os.path.join(self.org, "records", "people.yaml"), ORG_PEOPLE +
+              "\n- slug: pkral\n  kind: person\n  name: Pavol Kráľ\n  aliases: [Peto]\n")
+        self.build()
+        found = self.org_findings()
+        self.assertEqual([(f.code, f.detail) for f in found], [("org-duplicate", "peter-kral pkral")])
+        self.assertIn("„Peťo“", found[0].msg)               # tvar, ako je napísaný v projekte
+        self.assertEqual(self.wiki("agenda", "Peto")[0], 2)
+        # spoločné priezvisko (Peter Kráľ, Pavol Kráľ) nie je tá istá osoba
+        write(os.path.join(self.org, "records", "people.yaml"), ORG_PEOPLE +
+              "\n- slug: pkral\n  kind: person\n  name: Pavol Kráľ\n")
+        self.assertEqual(self.org_findings(), [])
+
     def test_build_never_writes_org(self):
         self.make_org()
         unsorted = ORG_SYSTEMS + "\n- slug: archiv\n  name: Archív\n  what:   archív\n"

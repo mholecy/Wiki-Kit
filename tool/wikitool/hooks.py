@@ -68,8 +68,11 @@ def check_commit_message(cfg, text, author_email=NOT_CHECKED):
         if kind in BODY_REQUIRED and len(bullets) < 2:
             problems.append("commit typu `%s` musí mať telo s aspoň dvoma odrážkami: čo sa zmenilo, ktoré ID, prečo"
                             % kind)
+    searched = text[:-1] if text.endswith("\n") else text
     for pattern in trailers(cfg):
-        if re.search(pattern, text, re.I):
+        # po riadkoch ako grep v stráži: `^` a `$` platia pre riadok, `[[:space:]]` neprejde na ďalší
+        regex = re.compile(config.python_pattern(pattern), re.I)
+        if any(regex.search(line) for line in searched.split("\n")):
             problems.append("správa obsahuje AI atribúciu (%s); odstráň ju" % pattern)
     if cfg.commit_email and author_email is not NOT_CHECKED:
         if not author_email:

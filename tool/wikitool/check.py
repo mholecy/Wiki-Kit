@@ -64,6 +64,7 @@ class Checker(object):
         self.pages = load_pages(cfg, lambda rel, why: self._lost.append((rel, why)))
         self.decisions = {}
         self._local = False
+        self._fix = "spusti `wiki build`"       # rada pri súbore, ktorý opraví build
         self._unscanned = {}      # cesta -> prípona súboru, v ktorom sa e-maily a telefóny hľadať nedajú
         self._targets = {}        # cesta odkazu -> `_resolved`
         self._real_root = os.path.realpath(cfg.root)
@@ -192,12 +193,10 @@ class Checker(object):
                              detail="%s %s" % (key, value))
                 else:
                     self.err("register", reg.relpath, msg)
-            fatal_text = set(reg.fatal)
             for ident, msg in reg.problems:
-                if "%s: %s" % (ident, msg) in fatal_text:
-                    continue
                 self.err("register", reg.relpath, "%s: %s" % (ident, msg))
-        for rel in build.lost_archives(self.cfg, recs):
+        lost = build.lost_archives(self.cfg, recs)
+        for rel in lost:
             self.warn("register", rel, build.lost_archive(rel), detail="archive-missing")
         for reg in recs.live.values():
             problem = build.missing_register(reg)
@@ -205,24 +204,34 @@ class Checker(object):
                 self.err("not-canonical", reg.relpath, problem, detail="not-canonical")
         if recs.fatal():
             return
+        merge = known = "spusti `wiki build`, ten ich zlúči"
+        try:
+            build.require_buildable(self.cfg, recs)
+        except WikiError:           # príčina je medzi nálezmi a build ju povie tiež
+            self._fix = merge = "`wiki build` to opraví, teraz by však odmietol a povedal prečo"
         for name in recs.archive:
             live = dict((it["id"], it) for it in recs.live[name].items)
             archived = dict((it["id"], it) for it in recs.archive[name].items)
             for ident in sorted(set(live) & set(archived)):
                 # Zhodná kópia je stopa prerušeného buildu a build ju zlúči; rôzny obsah rozrieši človek.
-                fix = (" (zhodná kópia po prerušenom builde; spusti `wiki build`, ten ich zlúči)"
-                       if live[ident] == archived[ident] else "")
-                self.err("register", recs.live[name].relpath, "%s je v records/ aj v archive/%s" % (ident, fix))
+                msg = "%s je v records/ aj v archive/" % ident
+                if live[ident] == archived[ident]:
+                    msg += " (zhodná kópia po prerušenom builde; %s)"
+                    self.err("register", recs.live[name].relpath, msg % merge, detail=msg % known)   # stály kľúč
+                else:
+                    self.err("register", recs.live[name].relpath, msg)
         for rel, text in sorted(build.planned_registers(recs).items()):
             path = os.path.join(self.cfg.root, rel)
             if not os.path.isfile(path) and rel.startswith("wiki/records/"):
                 continue            # chýbajúci živý register je ohlásený vyššie, `wiki build` ho nezaloží
+            if rel in lost:
+                continue            # aj stratený archív
             current = self._read(rel, "error", "kanonický tvar som neoveril") if os.path.isfile(path) else None
             if current is False:
                 continue
             if current != text:
                 why = "obsahuje uzavreté položky alebo nie je v kanonickom tvare" if current is not None else "chýba"
-                self.err("not-canonical", rel, "%s; spusti `wiki build`" % why, detail="not-canonical")
+                self.err("not-canonical", rel, "%s; %s" % (why, self._fix), detail="not-canonical")
 
     def _ref_ok(self, ref, allow_gate=False, allow_ext=False):
         if allow_ext and ref.startswith(schema.EXT_PREFIX):
@@ -506,7 +515,7 @@ class Checker(object):
             if rel in loaded:
                 self.sensitive_text(loaded[rel].text, rel, self.err)
             else:
-                self.sensitive_file(os.path.join(self.cfg.root, rel), rel)
+                self._note_attachments(rel, self.sensitive_file(os.path.join(self.cfg.root, rel), rel))
 
     def _sensitive_scope(self):
         """Cesty od koreňa súborov na disku, v ktorých sa hľadajú e-maily a telefóny, zoradené. Súbor, v ktorom sa
@@ -543,39 +552,45 @@ class Checker(object):
 
     def unscanned(self):
         """Jedno upozornenie za všetky súbory, v ktorých sa citlivé údaje hľadať nedajú (PDF, obrázky, …)."""
-        if not self._unscanned:
-            return
+        if self._unscanned:
+            self._warn_unscanned(self._unscanned.values(), min(rel.split("/")[0] for rel in self._unscanned))
+
+    def _warn_unscanned(self, found, path, layer=""):
         kinds = {}
-        for kind in self._unscanned.values():
+        for kind in found:
             kinds[kind] = kinds.get(kind, 0) + 1
         shown = ", ".join("%s: %d" % pair for pair in sorted(kinds.items(), key=lambda pair: (-pair[1], pair[0])))
-        tops = sorted(set(rel.split("/")[0] for rel in self._unscanned))
-        self.warn("unscanned", tops[0], "v %s neviem hľadať e-maily a telefóny (%s); prejdi ich sám, alebo k nim ulož "
-                  "textový prepis" % (plural(len(self._unscanned), "%d súbore", "%d súboroch", "%d súboroch"), shown),
+        self.warn("unscanned", path, "v %s neviem hľadať e-maily a telefóny (%s); prejdi ich sám, alebo k nim ulož "
+                  "textový prepis%s" % (plural(len(found), "%d súbore", "%d súboroch", "%d súboroch"), shown, layer),
                   detail="unscanned")
 
     def sensitive_file(self, path, rel=None, report=None, unreadable=False):
         """E-maily a telefóny v súbore. `report(code, rel, veta, riadok, detail)` mení úroveň nálezu
         (org vrstva hlási len upozornenia); predvolene je to chyba projektu. `unreadable`: súbor, ktorý
-        sa nedá prečítať, ohlási cez `report` a nekontroluje ho (org vrstva). V projekte sa súbor, ktorý
-        nie je UTF-8, prehľadá aj tak a nečitateľný súbor mimo stránok a registrov je chyba."""
+        sa nedá prečítať alebo nie je UTF-8, ohlási cez `report` (org vrstva). Súbor, ktorý nie je UTF-8, sa
+        prehľadá aj tak; v projekte je nečitateľný súbor mimo stránok a registrov chyba. Vráti druhy príloh,
+        v ktorých sa hľadať nedá."""
         rel = rel or os.path.relpath(path, self.cfg.root).replace(os.sep, "/")
         if rel == BASELINE:
-            return
+            return []
         try:
             with open(path, "rb") as handle:
                 data = handle.read()
             text, problem, mapped, hidden = decode(data, rel)
-            if unreadable:              # org vrstvu číta nástroj len ako UTF-8, aj UTF-16 je v nej chyba
-                data.decode("utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+        except OSError as exc:
             text, problem, mapped, hidden = None, exc, True, []
-        self._note_attachments(rel, hidden)
+        if unreadable and text is not None and problem is None:
+            try:                        # org vrstvu číta nástroj len ako UTF-8, aj UTF-16 je v nej chyba
+                data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                problem = exc
         if problem is not None and unreadable:
-            why = getattr(problem, "strerror", None) or "nie je to UTF-8 text"
-            report("unreadable", rel, "súbor sa nedá prečítať (%s), citlivé údaje v ňom som nekontroloval"
-                   % why, None, rel)
-            return
+            if text is None:
+                report("unreadable", rel, "súbor sa nedá prečítať (%s), citlivé údaje v ňom som nekontroloval"
+                       % (getattr(problem, "strerror", None) or problem), None, rel)
+            else:
+                report("unreadable", rel, "nie je to UTF-8 text; e-maily a telefóny som hľadal len v znakoch, ktoré sa "
+                       "dali prečítať", None, rel)
         if problem is not None and report is None and rel not in getattr(self, "_reported", ()):
             if text is None:
                 self._unreadable("error", rel, "%s, citlivé údaje v ňom som nekontroloval" % unreadable_reason(problem))
@@ -584,6 +599,7 @@ class Checker(object):
                                  "prečítať" % unreadable_reason(problem))
         if text is not None:
             self.sensitive_text(text, rel, report or self.err, mapped)
+        return hidden
 
     def _allowed_values(self):
         allow = set(prepare(v).lower() for v in self.cfg.allow_sensitive)
@@ -703,7 +719,7 @@ class Checker(object):
         for rel, text in sorted(build.generate(self.cfg, self.records, self.pages).items()):
             path = os.path.join(self.cfg.root, rel)
             if not os.path.isfile(path) or self._read(rel) != text:    # nečitateľný súbor build prepíše
-                self.err("generated-stale", rel, "nesedí s čerstvým vygenerovaním; spusti `wiki build`",
+                self.err("generated-stale", rel, "nesedí s čerstvým vygenerovaním; %s" % self._fix,
                          detail="generated-stale")
 
     def invariants(self):
@@ -819,9 +835,14 @@ class Checker(object):
             def report(code, rel, msg, line, detail):
                 self.warn("org", rel, "%s (org vrstva)" % msg, line, detail="%s %s" % (code, detail))
             known = set(rel for rel, _msg in org.problems)
-            for path in org.text_files():
+            files = org.text_files()
+            unscanned = list(org.unscanned)
+            for path in files:
                 rel = os.path.relpath(path, org.path).replace(os.sep, "/")
-                self.sensitive_file(path, org.display(rel), report, unreadable=rel not in known)
+                unscanned.extend(self.sensitive_file(path, org.display(rel), report, unreadable=rel not in known))
+            if unscanned:
+                # vlastný kód, nie `org`: PDF v org vrstve nie je problém, ktorý má hook pripomínať pri každom commite
+                self._warn_unscanned(unscanned, org.path, " (org vrstva)")
             for rel, msg in org.unreadable:
                 if rel.replace(os.sep, "/") not in known:
                     self.warn("org", org.display(rel), msg, detail="unreadable %s" % rel)
@@ -838,18 +859,19 @@ class Checker(object):
                                  it["slug"], it.get("name", ""), other.get("name", "")),
                              detail="%s %s" % (it["slug"], name))
 
-        def forms(item):
-            return set(f.strip().lower() for f in [item.get("name", "")] + item.get("aliases", []) if f.strip())
+        def forms(item):            # {tvar, ako ho porovnáva agenda: ako je napísaný}; samotné priezvisko nie
+            return dict((query.fold(f.strip()), f.strip())
+                        for f in [item.get("name", "")] + item.get("aliases", []) if f.strip())
         org_people = org.items("people")
         rel = self.records.live["people"].relpath
         for it in self.records.live["people"].items:
             mine = forms(it)
             for other in org_people:
-                same = sorted(mine & forms(other))
+                same = sorted(set(mine) & set(forms(other)))
                 if other["slug"] != it["slug"] and same:
                     self.warn("org-duplicate", rel, "`%s` má meno alebo alias „%s“, ktoré v org vrstve patrí `%s`; "
                               "agenda by túto osobu pod jedným slugom nenašla: použi slug z org vrstvy" % (
-                                  it["slug"], same[0], other["slug"]),
+                                  it["slug"], mine[same[0]], other["slug"]),
                               detail="%s %s" % (it["slug"], other["slug"]))
 
     def baseline(self):

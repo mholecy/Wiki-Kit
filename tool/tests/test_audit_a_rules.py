@@ -66,6 +66,76 @@ class MissingRegisterTest(RuleBase):
             self.put(rel, text)
             self.build()
 
+    def test_check_does_not_advise_build_that_would_refuse(self):
+        """0.1.12, B-3: rada `wiki build` len vtedy, keď ju build neodmietne."""
+        advice = "spusti `wiki build`"
+        self.put("wiki/records/tasks.yaml", TASK % ("A1", "done") + TASK % ("A2", "todo"))
+        self.commit()
+        self.put("wiki/records/tasks.yaml", TASK % ("A2", "done"))
+        self.assertIn(advice, " ".join(f.msg for f in self.findings()))
+        archive, glossary = self.path("wiki/archive/tasks.yaml"), self.path("wiki/records/glossary.yaml")
+        whole, words = read(archive), read(glossary)
+
+        def refused():
+            found = self.findings()
+            code, out = self.wiki("build")
+            self.assertEqual(code, 2, out)
+            self.assertNotIn(advice, " ".join(f.msg for f in found))
+            self.assertIn("not-canonical", [f.code for f in found if f.path == "wiki/records/tasks.yaml"])
+            self.assertEqual(self.wiki("check")[0], 1)
+        os.remove(archive)                                          # stratený archív
+        refused()
+        self.assertEqual([f.level for f in self.findings() if f.path == "wiki/archive/tasks.yaml"], ["warning"])
+        write(archive, whole)
+        os.remove(glossary)                                         # chýba iný živý register
+        refused()
+        write(glossary, words)
+        self.put("wiki/records/tasks.yaml", (TASK % ("A1", "done")).replace("title: x", "title: y")
+                 + TASK % ("A2", "done"))                           # A1 je v archíve s iným obsahom
+        refused()
+        if is_root():
+            return
+        self.put("wiki/records/tasks.yaml", TASK % ("A2", "done"))
+        os.chmod(self.path("wiki/topics"), 0)                       # priečinok, ktorý build nevie prečítať
+        self.addCleanup(os.chmod, self.path("wiki/topics"), 0o755)
+        refused()
+
+    def test_archive_that_is_not_a_file_is_an_error(self):
+        """Priečinok či odkaz do prázdna na mieste archívu: build padal na chybe systému a `check` ho aj tak radil."""
+        self.put("wiki/records/tasks.yaml", TASK % ("A1", "done"))
+        archive = self.path("wiki/archive/tasks.yaml")
+        for make, remove in ((os.mkdir, os.rmdir), (lambda path: os.symlink("nikde", path), os.remove)):
+            make(archive)
+            code, out = self.wiki("build")
+            self.assertEqual(code, 2, out)
+            self.assertIn("wiki/archive/tasks.yaml: na mieste registra nie je súbor", out)
+            found = self.findings()
+            self.assertEqual([(f.level, f.msg) for f in found if f.path == "wiki/archive/tasks.yaml"],
+                             [("error", "na mieste registra nie je súbor")])
+            self.assertNotIn("spusti `wiki build`", " ".join(f.msg for f in found))
+            code, out = self.wiki("tasks", "--all")
+            self.assertEqual(code, 2, out)
+            code, out = self.wiki("questions", "--blocks", "A99")
+            self.assertEqual(code, 2, out)
+            self.assertIn("neviem overiť: register wiki/archive/tasks.yaml sa nedá načítať", out)
+            code, out = self.wiki("find", "--all", "nic-take")
+            self.assertRegex(out, r"nedá prečítať.*wiki/archive/tasks\.yaml")
+            remove(archive)
+        self.assertEqual(self.wiki("build")[0], 0)
+
+    def test_known_copy_stays_known_when_build_would_refuse(self):
+        """Rada v náleze sa mení podľa stavu, jeho kľúč v baseline nie."""
+        self.put("wiki/records/tasks.yaml", TASK % ("A1", "done"))
+        self.commit()
+        self.put("wiki/records/tasks.yaml", TASK % ("A1", "done"))
+        copy = [f for f in self.by_code("register") if "zhodná kópia" in f.msg]
+        self.assertIn("spusti `wiki build`, ten ich zlúči", copy[0].msg)
+        self.assertEqual(copy[0].key, "register|wiki/records/tasks.yaml|" + copy[0].msg)     # ako v 0.1.11
+        os.remove(self.path("wiki/records/glossary.yaml"))
+        later = [f for f in self.by_code("register") if "zhodná kópia" in f.msg]
+        self.assertNotIn("spusti `wiki build`", later[0].msg)
+        self.assertEqual([f.key for f in later], [f.key for f in copy])
+
     def test_empty_list_register_is_fine(self):
         self.put("wiki/records/glossary.yaml", "[]\n")
         self.build()

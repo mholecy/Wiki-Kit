@@ -450,5 +450,86 @@ class AgendaPeopleRegisterTest(OrgBase):
         self.assertNotIn("Traceback", out)
 
 
+# --- 0.1.12: stratený archív a register, z ktorého `find` a agenda neberú mená ----------------
+
+class LostArchiveTest(CliBase):
+    """B-2: archív, ktorý je v poslednom commite a na disku chýba, nie je prázdny."""
+
+    def setUp(self):
+        super(LostArchiveTest, self).setUp()
+        self.put("wiki/records/tasks.yaml", TASKS.replace("status: todo", "status: done"))
+        self.put("wiki/records/questions.yaml", QUESTIONS)
+        self.build()
+        sh(["git", "add", "-A"], self.root)
+        self.assertEqual(sh(["git", "commit", "-q", "-m", "update: x"], self.root).returncode, 0)
+        os.remove(self.path("wiki/archive/tasks.yaml"))
+
+    def test_all_refuses_and_plain_listing_works(self):
+        for args in (("tasks", "--all"), ("tasks", "--all", "--id", "A2")):
+            code, out = self.wiki(*args)
+            self.assertEqual(code, 2, out)
+            self.assertIn("git checkout HEAD -- wiki/archive/tasks.yaml", out)
+            self.assertNotIn("skús --all", out)
+        self.assertEqual(self.wiki("tasks")[0], 0)
+        self.assertEqual(self.wiki("questions", "--all")[0], 0)     # jej archív sa nestratil
+        os.remove(self.path("wiki/archive/questions.yaml"))
+        code, out = self.wiki("questions", "--all")
+        self.assertEqual(code, 2, out)
+        self.assertIn("git checkout HEAD -- wiki/archive/questions.yaml", out)
+
+    def test_blocks_and_find_name_the_lost_archive(self):
+        code, out = self.wiki("questions", "--blocks", "A77")
+        self.assertEqual(code, 2, out)
+        self.assertIn("wiki/archive/tasks.yaml", out)
+        code, out = self.wiki("find", "--all", "sklad")
+        self.assertEqual(code, 0, out)
+        self.assertIn("wiki/archive/tasks.yaml", out)
+        self.assertNotIn("wiki/archive/tasks.yaml", self.wiki("find", "sklad")[1])
+
+    def test_missing_id_is_not_advised_to_use_all_twice(self):
+        sh(["git", "checkout", "HEAD", "--", "wiki/archive/tasks.yaml"], self.root)
+        code, out = self.wiki("tasks", "--all", "--id", "A99")
+        self.assertEqual(code, 0, out)
+        self.assertIn("bez výsledku: A99", out)
+        self.assertNotIn("--all", out)
+        self.assertIn("skús --all", self.wiki("tasks", "--id", "A99")[1])
+
+
+class AliasRegisterTest(OrgBase):
+    """B-4: keď sa register s menami nedá použiť, `find` a `agenda` to povedia."""
+
+    def test_find_names_register_without_aliases(self):
+        self.build()
+        self.assertNotIn("pozor", self.wiki("find", "Janka")[1])
+        for name in ("people", "systems", "glossary"):
+            rel = "wiki/records/%s.yaml" % name
+            original = read(self.path(rel))
+            self.put(rel, "a: [\n")
+            code, out = self.wiki("find", "Janka")
+            self.assertEqual(code, 0, out)
+            self.assertIn("pozor: register %s sa nedá načítať" % rel, out)
+            os.remove(self.path(rel))
+            self.assertIn("pozor: register %s chýba" % rel, self.wiki("find", "Janka")[1])
+            self.put(rel, original)
+
+    def test_find_names_unusable_org_register(self):
+        self.make_org()
+        self.assertNotIn("pozor", self.wiki("find", "Janka")[1])
+        write(os.path.join(self.org, "records", "people.yaml"), "a: [\n")
+        self.assertIn(os.path.join(self.org, "records", "people.yaml"), self.wiki("find", "Janka")[1])
+        os.rename(self.org, self.org + "-inde")
+        self.assertIn("pozor: %s" % self.org, self.wiki("find", "Janka")[1])
+
+    def test_agenda_names_missing_people_register(self):
+        self.make_org()
+        os.remove(self.path("wiki/records/people.yaml"))
+        code, out = self.wiki("agenda", "eva-mala")
+        self.assertEqual(code, 0, out)
+        self.assertIn("register wiki/records/people.yaml chýba", out)
+        code, out = self.wiki("agenda", "Peťo")
+        self.assertEqual(code, 2, out)
+        self.assertIn("register wiki/records/people.yaml chýba", out)
+
+
 if __name__ == "__main__":
     unittest.main()

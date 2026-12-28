@@ -36,6 +36,20 @@ class RegisterTest(Base):
         self.assertEqual(self.build().strip(), "build hotový, zmenených súborov: 0")
         self.assertClean()
 
+    def test_every_problem_is_reported_once_and_counted(self):
+        """R-1: neznáme pole bolo v registri dvakrát a kópie sa vyraďovali porovnaním vety; `tasks` hlási toľko chýb,
+        koľko ich vypíše `check`, aj keď je ID v súbore trikrát."""
+        row = "- {id: A1, title: x, priority: 9, status: todo, owner: it-tim, updated: 2026-01-01, farba: a, tvar: b}\n"
+        for text, count in ((row, 3), (row * 3, 5)):
+            self.put("wiki/records/tasks.yaml", text)
+            found = [f.msg for f in self.findings() if f.code == "register"]
+            self.assertEqual(len(found), count, found)
+            for field in ("farba", "tvar"):
+                self.assertEqual(len([msg for msg in found if "neznáme pole `%s`" % field in msg]), 1, found)
+            self.assertIn("má chyby (%d)" % count, self.wiki("tasks")[1])
+            code, out = self.wiki("build")
+            self.assertEqual((code, out.count("neznáme pole `farba`")), (2, 1), out)
+
     def test_awkward_strings_survive_the_round_trip(self):
         values = ["- začína pomlčkou", "  medzery okolo  ", "'apostrof' a \"úvodzovky\"", "true", "2026-01-01",
                   "tab\tvnútri", "riadok\n\n  odsadený\nkoniec ", "#mriežka", "emoji ✓ a č š ž", "[zátvorka]", "a: b"]

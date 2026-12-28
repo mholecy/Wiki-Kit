@@ -373,8 +373,12 @@ class Docs0110Test(unittest.TestCase):
         return text.split("## Verzia %s\n" % version)[1].split("\n## ")[0]
 
     def test_version_and_sections(self):
-        self.assertEqual(read(os.path.join(TOOL, "VERSION")).strip(), "0.1.11")
-        self.assertIn("(kit 0.1.11)", read(os.path.join(KIT, "SCHEMA.md")).split("\n")[0])
+        self.assertEqual(read(os.path.join(TOOL, "VERSION")).strip(), "0.1.12")
+        self.assertIn("(kit 0.1.12)", read(os.path.join(KIT, "SCHEMA.md")).split("\n")[0])
+        for rel in self.DOCS:
+            section = self.section(rel, "0.1.12")
+            for needle in ("--all", "unscanned", "org-duplicate", "archív", "kód"):
+                self.assertIn(needle, section, (rel, needle))
         for rel in self.DOCS:
             section = self.section(rel, "0.1.11")
             for needle in ("errors[].input", "<!--", "ubuntu-24.04"):

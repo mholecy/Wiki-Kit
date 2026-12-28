@@ -258,6 +258,39 @@ class SkillsTest(Base):
         for name in SKILLS:
             self.assertEqual(read(self.project_skill(name)), self.kit_skill(name, kit))
 
+    def test_upgrade_through_new_process_prints_a_usable_command(self):
+        """0.1.12, B-5: nástroj projektu dával `- ` pred každý riadok vety, ktorú vypísala nová verzia."""
+        kit = kit_copy(self, "kit", "9.0.0")
+        write(os.path.join(kit, "skills", "wiki-check", "SKILL.md"), self.kit_skill("wiki-check") + "\nnové\n")
+        shutil.rmtree(self.path(".claude/skills"))
+        lock(self, self.path(".claude"))
+        res = run_tool(self.root, "upgrade", "--kit", kit)
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertEqual([line[:9] for line in res.stdout.split("\n") if "cp -R" in line], ["    mkdir"], res.stdout)
+        os.chmod(self.path(".claude"), 0o755)
+        self.run_printed(res.stdout)
+        self.assertEqual(read(self.project_skill("wiki-check")), self.kit_skill("wiki-check", kit))
+
+    def test_locked_skills_that_did_not_change_need_no_command(self):
+        """0.1.12, B-8: skilly zhodné s kitom sa nekopírujú, takže chránený priečinok nevadí."""
+        for name in SKILLS:
+            path = self.project_skill(name)
+            os.chmod(path, 0o444)
+            self.addCleanup(os.chmod, path, 0o644)
+            lock(self, os.path.dirname(path))
+        code, out = self.wiki("upgrade", "--kit", KIT)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("cp -R", out)
+
+    def test_linked_skill_with_equal_content_is_still_replaced(self):
+        """0.1.12, B-8: preskočí sa len obyčajný zhodný súbor; odkaz ide bokom, aj keď vedie na rovnaký obsah."""
+        path, other = self.project_skill("wiki-check"), os.path.join(self.tmp, "inde.md")
+        os.rename(path, other)
+        os.symlink(other, path)
+        self.assertEqual(self.wiki("upgrade", "--kit", KIT)[0], 0)
+        self.assertFalse(os.path.islink(path))
+        self.assertTrue(os.path.islink(path + ".orig"))
+
     def test_init_without_write_access_to_skills_prints_the_command(self):
         target = os.path.join(self.tmp, "zamknuty")
         os.makedirs(os.path.join(target, ".claude"))

@@ -1,7 +1,10 @@
 """Projektová konfigurácia `wiki/wiki.yaml` a hľadanie koreňa projektu."""
 import difflib
+import functools
+import itertools
 import os
 import re
+import unicodedata
 import warnings
 
 import yaml
@@ -72,12 +75,65 @@ def clean_repo(repo):
     return os.path.normpath(repo).replace(os.sep, "/")
 
 
+_POSIX = {
+    "alpha": str.isalpha, "alnum": str.isalnum, "upper": str.isupper, "lower": str.islower, "space": str.isspace,
+    "digit": "0123456789".__contains__, "xdigit": "0123456789abcdefABCDEF".__contains__, "blank": " \t".__contains__,
+    "cntrl": lambda c: unicodedata.category(c) == "Cc", "print": str.isprintable,
+    "graph": lambda c: c.isprintable() and c != " ", "punct": lambda c: unicodedata.category(c)[0] in "PS"}
+_CLASS = r"\[:[^\]]*:\]"      # `[:space:]`
+_BRACKET = re.compile(r"\\.|(\[\^?)(\]?(?:%s|[^\]])*)\]" % _CLASS)      # hranatá zátvorka, nie `\[`
+# znak, trieda, rozsah alebo `a-z-[:x:]`; `[:` bez konca je tiež trieda (neuzavretá)
+_BRACKET_ITEM = re.compile(r"(C|.)(?:-(C|.)(?:-(?=(C)))?)?".replace("C", _CLASS + r"|\[:"))
+
+
+@functools.lru_cache(maxsize=None)
+def _posix_ranges(name):
+    """Znaky triedy ako rozsahy do hranatej zátvorky regexu (po U+1FFFF, teda aj s emoji)."""
+    codes = [n for n in range(0x20000) if not 0xd800 <= n < 0xe000 and _POSIX[name](chr(n))]
+    out = []
+    for _key, group in itertools.groupby(enumerate(codes), lambda pair: pair[1] - pair[0]):
+        run = [code for _pos, code in group]
+        out.append("\\U%08x-\\U%08x" % (run[0], run[-1]))
+    return "".join(out)
+
+
+def python_pattern(pattern):
+    """Vzor pre grep (ERE) ako vzor pre `re`. Triedy ako `[:space:]` Python nepozná a vzor s nimi by potichu nikdy
+    neplatil; spätná lomka je v hranatej zátvorke obyčajný znak. Vzor, ktorý grep odmietne alebo ho rôzne grepy či
+    `re` čítajú inak, je `re.error`: neznáma či neuzavretá trieda, trieda ako kraj rozsahu (`[[:space:]-z]`), trieda
+    mimo zátvorky (`a[:space:]b`) a lomka ako v Pythone (`[\\s]`, `[^\\]]`)."""
+    def item(match):
+        parts = [part for part in match.groups() if part]
+        classes = [part for part in parts if part.startswith("[:")]
+        if not classes:
+            return "-".join(re.escape(part) for part in parts)
+        if len(parts) > 1:
+            raise re.error("trieda %s nemôže byť kraj rozsahu, pomlčku daj na koniec zátvorky" % classes[0])
+        if classes[0][2:-2] not in _POSIX:
+            raise re.error("neznáma alebo neuzavretá trieda %s" % classes[0])
+        return _posix_ranges(classes[0][2:-2])
+
+    def bracket(match):
+        opening, body = match.groups()
+        if opening is None:
+            return match.group(0)
+        if opening == "[" and re.match(r":\w+:\Z", body):
+            raise re.error("triedu daj do hranatej zátvorky: `[[%s]]`" % body)
+        if re.search(r"\\([A-Za-z0-9-]|\Z)", body.replace(r"\\", "")):
+            raise re.error(r"spätná lomka je v hranatej zátvorke obyčajný znak: namiesto `[\s]` napíš `[[:space:]]`, "
+                           r"namiesto `[\w]` `[[:alnum:]_]`, zátvorku `]` daj na začiatok (`[]x]`), "
+                           r"pomlčku na koniec, lomku zdvoj")
+        return opening + _BRACKET_ITEM.sub(item, body) + "]"
+    return _BRACKET.sub(bracket, pattern)
+
+
 GUARD_KEYS = ("email", "block", "warn", "trailers")
 
 
 def guard_problems(guard):
     """Chyby v mape `guard` (zoznam viet). Vzory sa skúsia preložiť Python `re`: grep (ERE) je iný
-    dialekt, takže je to len hrubá kontrola; vzor, ktorý odmietne až grep, zastaví hook sám."""
+    dialekt, takže je to len hrubá kontrola; vzor, ktorý odmietne až grep, zastaví hook sám. `trailers` používa aj
+    hook wiki cez `python_pattern`, preto sa skúšajú v tej podobe."""
     out = ["neznámy kľúč `guard.%s`" % key for key in guard if key not in GUARD_KEYS]
     for key in GUARD_KEYS[1:]:
         value = guard.get(key)
@@ -93,7 +149,7 @@ def guard_problems(guard):
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")     # `[[:alnum:]]` je ERE; Python ho prijme s varovaním
-                    re.compile(pattern)
+                    re.compile(python_pattern(pattern) if key == "trailers" else pattern)
             except re.error as exc:
                 out.append("`guard.%s`: vzor `%s` nie je platný regex (%s)" % (key, pattern, exc))
     if guard.get("email") is not None and not isinstance(guard.get("email"), str):

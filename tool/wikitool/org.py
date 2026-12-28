@@ -11,6 +11,7 @@ import yaml
 
 from .records import Register, cut_by_hash, cut_message, strict_load
 from .scaffold import _check_email
+from .sensitive import scannable
 from .util import WikiError, first_commit_hint, git, read, write
 
 ORG_FILE = "org.yaml"
@@ -71,6 +72,7 @@ class Org(object):
         self.readable = False       # org.yaml sa dal prečítať ako mapa
         self.has_file = False       # priečinok má org.yaml (je to org vrstva)
         self.unreadable = []        # (cesta v org vrstve, veta) z posledného text_files()
+        self.unscanned = []         # druhy súborov z posledného text_files(), v ktorých sa hľadať nedá
         self.registers = {}
         self.loaded = dict((name, False) for name in REGISTERS)
         self.rejected = dict((name, set()) for name in REGISTERS)
@@ -163,10 +165,7 @@ class Org(object):
                 rejected.add(slug)
                 cut[reg.cut_text(line, key, value, kind)] = slug
         rejected.update(ident for ident, _msg in reg.problems)
-        known = set("%s: %s" % pair for pair in reg.problems)
         for msg in reg.fatal:
-            if msg in known:
-                continue
             if msg in cut:
                 msg += "; položku `%s` nepoužívam" % cut[msg]
             elif any(msg == "`%s` je v súbore dvakrát" % slug for slug in twice):
@@ -191,8 +190,9 @@ class Org(object):
     KNOWN = (ORG_FILE, "README.md", "records", "policies")
 
     def text_files(self):
-        """Textové súbory org vrstvy na kontrolu citlivých údajov: len org.yaml, README.md, records/ a
-        policies/, a len keď priečinok org vrstvou je (má org.yaml)."""
+        """Súbory org vrstvy na kontrolu citlivých údajov: len org.yaml, README.md, records/ a policies/, a len keď
+        priečinok org vrstvou je (má org.yaml). Prípony sú tie isté ako v projekte; súbor, v ktorom sa hľadať nedá,
+        si poznačí do `unscanned`."""
         if not self.has_file:
             return []
         out = []
@@ -201,7 +201,7 @@ class Org(object):
             path = getattr(exc, "filename", None) or self.path
             self.unreadable.append((os.path.relpath(path, self.path), "priečinok sa nedá prečítať (%s); jeho súbory "
                                     "som nekontroloval" % (exc.strerror or exc)))
-        self.unreadable = []
+        self.unreadable, self.unscanned = [], []
         for rel in self.KNOWN:
             top = os.path.join(self.path, rel)
             if os.path.isfile(top):
@@ -209,9 +209,15 @@ class Org(object):
                 continue
             for folder, dirs, files in os.walk(top, onerror=unreadable):
                 dirs[:] = sorted(d for d in dirs if d != ".git")
+                hidden = any(part.startswith(".") for part in os.path.relpath(folder, self.path).split(os.sep))
+                for name in dirs:           # os.walk do nich nevojde
+                    if os.path.islink(os.path.join(folder, name)) and not (hidden or name.startswith(".")):
+                        self.unscanned.append("symlink na priečinok")
                 for name in sorted(files):
-                    if name.endswith((".md", ".yaml", ".yml", ".txt")):
+                    if scannable(name):
                         out.append(os.path.join(folder, name))
+                    elif not (hidden or name.startswith(".")):          # .gitkeep, .DS_Store
+                        self.unscanned.append(os.path.splitext(name)[1].lower() or "bez prípony")
         return out
 
 
