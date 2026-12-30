@@ -667,5 +667,28 @@ class SourceUrl018Test(Base):
         found = [f.render() for f in self.findings() if f.path.startswith("wiki/sources/")]
         self.assertEqual(found, [])
 
+
+TASKS = "wiki/records/tasks.yaml"
+
+
+class PaddedIdTest(Base):
+    """Audit 0.1.10, B2: ID s medzerou navyše."""
+
+    def test_padded_id_is_a_duplicate(self):
+        for second in ('"A1 "', "' A1'"):
+            self.put(TASKS, TASK % "it-tim" + "\n" + (TASK % "peter-kral").replace("id: A1", "id: " + second))
+            before = read(self.path(TASKS))
+            code, out = self.wiki("check")
+            self.assertEqual(code, 1, out)
+            self.assertIn("`A1` je v súbore dvakrát", out)
+            self.assertEqual(self.wiki("build")[0], 2)
+            self.assertEqual(read(self.path(TASKS)), before)
+
+    def test_padded_id_alone_is_cleaned_by_build(self):
+        self.put(TASKS, (TASK % "it-tim").replace("id: A1", 'id: "A1 "'))
+        self.build()
+        self.assertIn("- id: A1\n", read(self.path(TASKS)))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

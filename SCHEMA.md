@@ -1,4 +1,4 @@
-# SCHEMA wiki (kit 0.1.12)
+# SCHEMA wiki (kit 0.1.13)
 
 Pravidlá spoločné pre všetky projekty. Čo je projekt, čo je dôverné a aké má brány, hovorí `CLAUDE.md` a `wiki/wiki.yaml`. Tento súbor sa v projekte neupravuje; mení sa v kite a prenáša príkazom `wiki upgrade`.
 

@@ -16,10 +16,10 @@ description: Kontrola projektovej wiki pred commitom. Použi pred každým commi
    - `org`, `org-unknown-slug`: org vrstva alebo jej položka sa nedá použiť a slugy z nej sa neoverujú (pri commite to hook ukáže jedným riadkom `pozor: org vrstva …`). Oprav cestu `org:` vo `wiki/wiki.yaml` alebo chybu v org vrstve (commit tam, nie v projekte); preklep v slugu oprav v projekte.
    - `org-duplicate`: osoba je v projekte pod iným slugom než v org vrstve. V projekte použi slug z org vrstvy, inak ju agenda nenájde.
    - `unknown-person`: `proposed_by` alebo `decided_by` rozhodnutia nemá slug z `people.yaml` ani z org vrstvy, takže ho `wiki agenda` nikomu neukáže. Napíš slug.
-   - `topic-code`: pole `code` témy má zlý tvar a `wiki drift` ju neoverí. Oprav `code`.
+   - `topic-code`: pole `code` témy má zlý tvar alebo menuje repo, ktoré nie je v `repo` ani `repos` vo `wiki/wiki.yaml`; `wiki drift` ju neoverí. Oprav `code`.
    - `unreadable`: súbor nie je UTF-8 alebo chýba právo čítania, takže časť kontroly neprebehla. Oprav kódovanie či právo; ako chyba blokuje commit.
    - `unscanned`: v súboroch (PDF, obrázky) sa e-maily a telefóny hľadať nedajú. Prejdi ich sám.
-   - `immutable`: commit mení alebo maže uložený zdroj. Vráť ho; výnimka je vynechanie citlivého údaja.
+   - `immutable`: commit mení alebo maže uložený zdroj (`raw/`, `sources/`, originál z `raw_dirs`). Vráť ho; výnimka je vynechanie citlivého údaja.
    - `unknown-dir`: stránky mimo priečinkov wiki. Presuň ich.
    - `skills`: skilly z kitu chýbajú alebo sa líšia. Spusti `wiki upgrade`, alebo ich vlastník vypne `skills: false`.
 3. `wiki drift`: témy, ktorých kód sa od overenia zmenil (`DRIFT`) alebo sa nedá overiť (`NEOVERENÉ`). Tému neprepisuj naslepo; over ju v repe a nastav `code.verified_at` na commit, na ktorom si ju overil.

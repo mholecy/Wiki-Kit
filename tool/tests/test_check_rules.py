@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Audit 0.1.10, A1, A5, A6, A7, A12, A13: chýbajúci register, čo smie do baseline,
-wiki.yaml, neznáme priečinky, drobnosti.
+"""`wiki check` a `wiki build`: chýbajúci register, čo smie do baseline, wiki.yaml, neznáme priečinky,
+rozhodnutia, `code` v hlavičke témy.
 
-Spustenie: cd tool/tests && python3 -m unittest test_audit_a_rules -v
+Spustenie: cd tool/tests && python3 -m unittest test_check_rules -v
 """
 import os
 import re
@@ -11,13 +11,14 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import KIT, TODAY, TOPIC_HEAD, Base, sh, snapshot  # noqa: E402
+from support import TODAY, TOPIC_HEAD, Base, sh, snapshot  # noqa: E402
 
-from wikitool import build, check, config, invariants, pages  # noqa: E402
+from wikitool import build, check, config, invariants, pages, query  # noqa: E402
+from wikitool.pages import Page  # noqa: E402
 from wikitool.util import WikiError, plural, read, write  # noqa: E402
 
 TASK = "- {id: %s, title: x, priority: 3, status: %s, owner: it-tim, updated: 2026-01-02}\n"
-NEVER = ("generated-stale", "not-canonical", "staged", "unreadable", "unscanned")
+NEVER = ("generated-stale", "not-canonical", "raw-dirs", "staged", "unreadable", "unscanned")
 
 
 def is_root():
@@ -39,6 +40,8 @@ class RuleBase(Base):
 
 
 class MissingRegisterTest(RuleBase):
+    """Audit 0.1.10, A1: chýbajúci register a stratený archív."""
+
     def test_build_refuses_and_writes_nothing(self):
         self.commit()
         for name in ("tasks", "people", "glossary"):
@@ -213,6 +216,8 @@ class MissingRegisterTest(RuleBase):
 
 
 class BaselineTest(RuleBase):
+    """Audit 0.1.10, A5: čo smie do baseline."""
+
     def test_never_stored_and_counted(self):
         self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n[zlý](nie.md)\n")
         self.put("raw/x.pdf", "%PDF")
@@ -248,6 +253,8 @@ class BaselineTest(RuleBase):
 
 
 class ConfigTest(RuleBase):
+    """Audit 0.1.10, A6: preklepy a neplatné hodnoty vo wiki.yaml."""
+
     def problems(self, text):
         base = "project: P\n"
         write(self.path("wiki/wiki.yaml"), base + text)
@@ -300,6 +307,8 @@ class ConfigTest(RuleBase):
 
 
 class UnknownDirTest(RuleBase):
+    """Audit 0.1.10, A7: stránky mimo priečinkov wiki."""
+
     def test_one_warning_per_folder(self):
         self.put("wiki/poznamky/a.md", "# A\n")
         self.put("wiki/poznamky/hlbsie/b.md", "# B\n")
@@ -323,6 +332,8 @@ class UnknownDirTest(RuleBase):
 
 
 class SmallThingsTest(RuleBase):
+    """Audit 0.1.10, A12: drobnosti v `check` a `build`."""
+
     def test_mixed_keys_in_invariants(self):
         item = "- id: I-1\n  question: Q\n  must_contain: [a]\n  reviewed: 2026-01-01\n  %s: x\n"
         for keys in ("1: a\n  zly", "null: a\n  zly", "2026-01-01: a\n  1.5", "[a, b]: a\n  zly", "true: a\n  1"):
@@ -397,12 +408,136 @@ class SmallThingsTest(RuleBase):
         self.assertIn("rozhodnutia sa nedajú prečítať (wiki/topics", out)       # zvyšok projektu v agende ostane
 
 
-class SkillTest(unittest.TestCase):
-    def test_skill_names_new_codes_within_limit(self):
-        text = read(os.path.join(KIT, "skills", "wiki-check", "SKILL.md"))
-        for code in ("unscanned", "unknown-dir", "immutable"):
-            self.assertIn("`%s`" % code, text)
-        self.assertLess(len(text.split()), 450)
+class HookAndBuildTest(Base):
+    """Audit 0.1.10, review A8: `immutable` v hooku je jeden riadok, build s nečitateľným priečinkom nič nezmení."""
+
+    def git(self, *args):
+        return sh(["git"] + list(args), self.root)
+
+    def test_immutable_is_one_line_in_the_hook(self):
+        for name in ("a", "b"):
+            self.put("raw/%s.txt" % name, "zápis\n")
+        self.build()
+        self.git("add", "-A")
+        self.assertEqual(self.git("commit", "-q", "-m", "update: x").returncode, 0)
+        self.assertEqual(self.wiki("check", "--staged", "--quiet"), (0, ""))
+        self.put("raw/a.txt", "iné\n")
+        self.git("rm", "-q", "raw/b.txt")
+        self.git("add", "-A")
+        code, out = self.wiki("check", "--staged", "--quiet")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(out.strip().split("\n")), 1, out)
+        self.assertIn("raw/a.txt", out)
+        self.assertIn("raw/b.txt", out)
+        self.assertIn("neblokuje", out)
+        res = self.git("commit", "-m", "update: y")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("raw/a.txt", res.stdout)
+
+    def test_build_with_unreadable_folder_leaves_registers(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root prečíta aj priečinok bez práva")
+        self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n")
+        self.build()
+        self.put("wiki/records/tasks.yaml", "- {id: A1, title: x, priority: 3, status: done, owner: it-tim, "
+                 "updated: 2026-01-02}\n")
+        before = snapshot(os.path.join(self.root, "wiki"))
+        os.chmod(self.path("wiki/topics"), 0)
+        self.addCleanup(os.chmod, self.path("wiki/topics"), 0o755)
+        self.assertEqual(self.wiki("build")[0], 2)
+        os.chmod(self.path("wiki/topics"), 0o755)
+        self.assertEqual(snapshot(os.path.join(self.root, "wiki")), before)
+
+
+DECISION = ("---\ntitle: Zálohy raz denne\ntype: decision\nstatus: %s\ndate: 2026-01-02\n%s---\n# D-001\n")
+
+
+class DecisionPeopleCheckTest(Base):
+    """Audit WS-R2, C3: kto rozhodnutie navrhol a kto rozhoduje."""
+
+    def test_unknown_person_in_decision_is_a_warning(self):
+        self.put("wiki/decisions/D-001-zalohy.md",
+                 DECISION % ("proposed", "proposed_by: Janka\ndecided_by: riaditeľ\n"))
+        found = [f for f in self.findings() if f.code == "unknown-person"]
+        self.assertEqual(sorted(f.level for f in found), ["warning", "warning"], [f.render() for f in found])
+        self.assertTrue(all(f.path == "wiki/decisions/D-001-zalohy.md" for f in found))
+        janka = [f for f in found if "Janka" in f.msg][0]
+        self.assertIn("jana-novakova", janka.msg)      # meno či alias osoby: navrhne slug
+        self.assertNotIn("unknown-person", self.codes("error"))
+
+    def test_known_slugs_are_silent(self):
+        self.put("wiki/decisions/D-001-zalohy.md",
+                 DECISION % ("decided", "proposed_by: jana-novakova\ndecided_by: it-tim\n"))
+        self.assertNotIn("unknown-person", self.codes())
+
+
+TASK_DONE = "- {id: A1, title: x, priority: 2, status: done, owner: it-tim, updated: 2026-01-05}\n"
+
+
+class CheckFollowupTest(Base):
+    """Audit WS-R2: zhodná kópia v archíve, chybné `code` v hlavičke témy."""
+
+    def test_identical_copy_in_archive_says_run_build(self):
+        self.put("wiki/records/tasks.yaml", TASK_DONE)
+        self.put("wiki/archive/tasks.yaml", TASK_DONE)
+        found = [f for f in self.findings() if "aj v archive/" in f.msg]
+        self.assertEqual(len(found), 1, [f.render() for f in self.findings()])
+        self.assertIn("wiki build", found[0].msg)
+
+    def test_different_copy_in_archive_does_not_say_build(self):
+        self.put("wiki/records/tasks.yaml", TASK_DONE.replace("status: done", "status: todo"))
+        self.put("wiki/archive/tasks.yaml", TASK_DONE)
+        found = [f.msg for f in self.findings() if "aj v archive/" in f.msg]
+        self.assertEqual(found, ["A1 je v records/ aj v archive/"])
+
+    def test_invalid_code_spec_warns_like_drift(self):
+        for spec, code in (('{paths: ["  "], verified_at: "abc1234"}', "topic-code"),
+                           ('{paths: [src/], verified_at: "--all"}', "topic-code"),
+                           ('{paths: [], verified_at: "abc1234"}', "frontmatter"),
+                           ('{paths: src/, verified_at: "abc1234"}', "frontmatter"),
+                           ('{paths: [1], verified_at: "abc1234"}', "frontmatter")):
+            self.put("wiki/topics/sklad.md", TOPIC_HEAD.replace("sources: []", "sources: []\ncode: " + spec)
+                     + "# Sklad\n")
+            found = [f for f in self.findings() if f.path == "wiki/topics/sklad.md" and f.code == code]
+            self.assertTrue(found, spec)
+            if code == "topic-code":
+                self.assertEqual(found[0].level, "warning")
+                spec_msg = query._code_spec(Page(self.root, "wiki/topics/sklad.md").meta["code"])
+                self.assertIn(spec_msg, found[0].msg)
+        self.put("wiki/topics/sklad.md", TOPIC_HEAD.replace("sources: []", 'sources: []\ncode: {paths: [src/], '
+                                                            'verified_at: "abc1234"}') + "# Sklad\n")
+        self.assertNotIn("topic-code", self.codes())
+
+
+class RepoLinkTest(Base):
+    """Audit WS-R2: odkaz do repa je upozornenie."""
+
+    repo = "app"
+
+    def test_repo_link_still_warns(self):
+        os.makedirs(self.path("app/src"))
+        write(self.path("app/src/a.py"), "a = 1\n")
+        self.put("wiki/topics/sklad.md", TOPIC_HEAD + "# Sklad\n\n[kód](../../app/src/a.py)\n")
+        self.assertIn("repo-link", self.codes())
+
+
+class EmptyCodeSpecTest(Base):
+    """Audit WS-R2, review: prázdne `code` hlási `check` vtedy, keď ho odmietne `drift`."""
+
+    def test_empty_code_warns_exactly_when_drift_rejects(self):
+        for spec in ("{}", "[]", '"   "'):
+            self.put("wiki/topics/sklad.md", TOPIC_HEAD.replace("sources: []", "sources: []\ncode: " + spec)
+                     + "# Sklad\n")
+            raw = Page(self.root, "wiki/topics/sklad.md").meta["code"]
+            self.assertIsInstance(query._code_spec(raw), str, spec)      # drift ju odmietne (NEOVERENÉ)
+            found = [f for f in self.findings() if f.path == "wiki/topics/sklad.md" and f.code == "topic-code"]
+            self.assertEqual(len(found), 1, spec)
+            self.assertEqual(found[0].level, "warning")
+            self.assertIn(query._code_spec(raw), found[0].msg)
+
+    def test_null_code_is_silent_like_drift(self):
+        self.put("wiki/topics/sklad.md", TOPIC_HEAD.replace("sources: []", "sources: []\ncode:") + "# Sklad\n")
+        self.assertNotIn("topic-code", self.codes())
 
 
 if __name__ == "__main__":

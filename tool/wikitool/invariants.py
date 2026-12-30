@@ -10,7 +10,7 @@ import unicodedata
 import yaml
 
 from .records import _scalar, cut_by_hash, cut_message, strict_load, to_date
-from .util import WikiError, git, read, unreadable_reason, write
+from .util import WikiError, git, output_text, read, unreadable_reason, write
 
 INVARIANTS = "wiki/checks/invariants.yaml"
 LAST_AUDIT = "wiki/checks/last-audit.yaml"
@@ -108,7 +108,7 @@ def questions(cfg):
            ""]
     for item in items:
         out.append("%s: %s" % (item["id"], " ".join(item["question"].split())))
-    return "\n".join(out)
+    return output_text(out)
 
 
 def _answers(path):
@@ -197,7 +197,7 @@ def grade(cfg, path, today):
             % (_scalar(today), _scalar(_head(cfg)), _scalar(previous), _scalar(passed), _scalar(failed)))
     write(os.path.join(cfg.root, LAST_AUDIT), text)
     out.append("invarianty: prešlo %d z %d; výsledok je v %s" % (len(passed), len(items), LAST_AUDIT))
-    return "\n".join(out), 0 if not failed else 1
+    return output_text(out), 0 if not failed else 1
 
 
 def audit_problems(text):

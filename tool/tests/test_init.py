@@ -536,7 +536,8 @@ class InitEmail018Test(unittest.TestCase):
 
     def test_email_from_global_git_config(self):
         gitconfig = os.path.join(self.tmp, "gitconfig")
-        write(gitconfig, "[user]\n\temail = peter.kral@example.com\n\tname = Peter Kral\n")
+        write(gitconfig, "[user]\n\temail = peter.kral@example.com\n\tname = Peter Kral\n"
+              "[maintenance]\n\tauto = false\n")
         res = self.init(env=dict(os.environ, GIT_CONFIG_GLOBAL=gitconfig))
         self.assertEqual(res.returncode, 0, res.stdout)
         self.assertIn("autor je `peter.kral@example.com`", self.text("CLAUDE.md"))
@@ -573,6 +574,30 @@ class InitEmail018Test(unittest.TestCase):
         lines = [note for note in result.notes if "vzal z git config" in note]
         self.assertEqual(len(lines), 1, result.notes)
         self.assertIn("CLAUDE.md.kit", lines[0])
+
+
+class FreemailTest(unittest.TestCase):
+    """Audit 0.1.10, C11: doména verejnej pošty by povolila každú adresu na nej; adresa autora je povolená aj tak."""
+
+    def domains(self, email):
+        return scaffold._values(KIT, "/tmp/x", "P", None, email)["DOMAINS_YAML"]
+
+    def test_domains(self):
+        for domain in ("gmail.com", "Outlook.com", "icloud.com", "seznam.cz", "azet.sk", "zoznam.sk", "centrum.sk"):
+            self.assertEqual(self.domains("jana@" + domain), '["example.com"]', domain)
+        self.assertEqual(self.domains("jana@firma.example"), '["example.com", "firma.example"]')
+
+    def test_author_address_is_allowed_by_check(self):
+        tmp = tempfile.mkdtemp(prefix="wikitest-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        root = os.path.join(tmp, "p")
+        scaffold.init(root, "P", email="jana@gmail.com", commit=False)
+        write(os.path.join(root, "raw", "2026-01-01-x.txt"), "od jana@gmail.com\n")
+        tool = [sys.executable, os.path.join(root, "tools", "wiki", "wiki"), "check"]
+        self.assertNotIn("[email]", sh(tool, root).stdout)
+        write(os.path.join(root, "raw", "2026-01-01-x.txt"), "od iny@gmail.com\n")
+        self.assertIn("[email]", sh(tool, root).stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

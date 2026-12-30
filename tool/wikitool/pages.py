@@ -132,13 +132,14 @@ def _heading(line):
 
 
 class Page(object):
-    def __init__(self, root, relpath):
+    def __init__(self, root, relpath, text=None):
+        """`text`: obsah, ktorý nie je z disku (stránka z commitu)."""
         self.root = root
         self.relpath = relpath
         self.path = os.path.join(root, relpath)
         self.unreadable = None    # prečo sa súbor nedá prečítať (prevzatá wiki: iné kódovanie, práva)
         try:
-            self.text = read(self.path)
+            self.text = read(self.path) if text is None else text
         except (OSError, ValueError) as exc:
             self.text = ""
             self.unreadable = unreadable_reason(exc)

@@ -10,9 +10,8 @@ import os
 import yaml
 
 from .records import Register, cut_by_hash, cut_message, strict_load
-from .scaffold import _check_email
 from .sensitive import scannable
-from .util import WikiError, first_commit_hint, git, read, write
+from .util import WikiError, check_email, first_commit_hint, git, read, write
 
 ORG_FILE = "org.yaml"
 FIRST_COMMIT = "kit: založenie org vrstvy"
@@ -257,7 +256,7 @@ def for_config(cfg):
 
 def init_org(path, email=None):
     """Založí kostru org vrstvy, git bez remote a prvý commit. Vráti (cesta, vety, ok)."""
-    _check_email(email)                 # e-mail ide do git config: rovnaké pravidlo ako `wiki init`
+    check_email(email)                  # e-mail ide do git config: rovnaké pravidlo ako `wiki init`
     target = os.path.abspath(path)
     if os.path.lexists(target) and not os.path.isdir(target):
         raise WikiError("%s existuje a nie je priečinok" % target)

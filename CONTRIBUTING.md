@@ -13,7 +13,8 @@ python3 tool/tests/test_upgrade.py
 ```
 - Testy musia prejsť na systémovom Pythone 3.9 (macOS) aj na novšom Pythone; CI ich púšťa na Ubuntu a macOS s Pythonom 3.9 a 3.12; Python 3.9 na macOS beží na Intel runneri, lebo pre arm64 ho setup-python nemá (`.github/workflows/ci.yml`).
 - Bez nových závislostí. Jediná je PyYAML, pribalený v `tool/vendor/yaml` (MIT); kód pod `tool/vendor/` sa neupravuje.
-- Testy si vypínajú globálnu konfiguráciu gitu (`GIT_CONFIG_GLOBAL`), takže nezávisia od stroja. Históriu kitu z gitu nečítajú.
+- Testy majú namiesto globálnej konfigurácie gitu vlastnú (`GIT_CONFIG_GLOBAL` = `tool/tests/gitconfig`), takže nezávisia od stroja. Vypína údržbu gitu na pozadí: tá by menila `.git`, kým ho test kopíruje. Históriu kitu z gitu nečítajú.
+- Test patrí do súboru podľa oblasti, nie podľa auditu či verzie; z čoho vznikol, povie docstring triedy (`Audit 0.1.10, B6: …`).
 - Spoločné pomôcky (`Base`, `OrgBase`, `CloneBase`, `sh`, `old_kit`, …) sú v `tool/tests/support.py`; nový testový modul ich berie odtiaľ. `Base` projekt nezakladá v každom teste: `support.new_project` raz za beh spustí `wiki init` a potom kopíruje (beh je asi 3× kratší). Test, ktorý overuje samotný `init`, volá `scaffold.init` priamo.
 - Testy upgradu zo starých verzií berú kit 0.1.5, 0.1.6 a 0.1.7 z `tool/tests/fixtures/kit-*.tar.gz`. Ako vznikli a čo sa z nich vyčistilo (prezývka v docstringu, `tool/tests`), opisuje `tool/tests/fixtures/README.md`. Pred commitom nového tarballu prejdi jeho obsah (`tar -xzOf … | grep -a -i -E …`) so svojím zoznamom zakázaných slov a aktualizuj kontrolné súčty v tom README.
 - `test_contract.py` stráži zmluvu dokumentácie s kódom: každé `wiki <príkaz> --prepínač` v `SCHEMA.md`, `README.md`, `CONTRIBUTING.md`, `template/CLAUDE.md` a skilloch existuje v `cli.parser()` a každý kód nálezu, ktorý menuje skill `wiki-check`, hlási `check.py`.

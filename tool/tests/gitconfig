@@ -1,0 +1,4 @@
+# Globálna konfigurácia gitu pre testy (support.py): git po commite sám spúšťa údržbu na pozadí. Tá ešte balí a maže
+# objekty v .git, keď test repo už kopíruje, premenúva alebo maže, a kópia potom zriedka padne.
+[maintenance]
+	auto = false

@@ -143,7 +143,7 @@ PAGES = {
             F("summary", "str", "jedna veta: čo na stránke je (ide do catalog.md)", True),
             F("updated", "date", "posledná zmena stránky", True),
             F("sources", "paths", "stránky v sources/"),
-            F("code", "code", "{paths: [...], verified_at: <commit>}: kód, o ktorom stránka tvrdí; cesta je súbor, priečinok alebo vzor (tools/*.py)"),
+            F("code", "code", "{paths: [...], verified_at: <commit>}: kód, o ktorom stránka tvrdí; cesta je súbor, priečinok alebo vzor (tools/*.py); kód v inom repe než `repo` z wiki.yaml: pridaj `repo: <položka z `repos`>`; viac repozitárov: zoznam takých máp, každé repo raz"),
         ],
     },
     "source": {
@@ -154,7 +154,7 @@ PAGES = {
             F("type", "enum", "typ stránky", True, ("source",)),
             F("date", "date", "kedy sa udalosť stala", True),
             F("actors", "slugs", "kto v zdroji vystupuje"),
-            F("raw", "rootpaths", "snímky v raw/ (cesta od koreňa projektu)"),
+            F("raw", "rootpaths", "originály v raw/ alebo v priečinku z `raw_dirs` vo wiki.yaml (cesta od koreňa projektu)"),
             F("url", "str", "adresa originálu; povinná pri externom zdroji, inak pole vynechaj"),
         ],
     },

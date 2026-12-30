@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Audit 0.1.10, A9, A11: kotvy ako na GitHube, čo je odkaz a čo kód či komentár, lineárny čas.
+"""Stránky (`wikitool/pages.py`): nadpisy a ich kotvy, čo je odkaz a čo kód či komentár, cieľ odkazu,
+lineárny čas.
 
-Spustenie: cd tool/tests && python3 -m unittest test_audit_a_pages -v
+Spustenie: cd tool/tests && python3 -m unittest test_pages -v
 """
 import os
 import sys
@@ -44,6 +45,8 @@ class PagesBase(Base):
 
 
 class AnchorTest(PagesBase):
+    """Audit 0.1.10, A9: kotvy nadpisov ako na GitHube."""
+
     def test_anchor_table(self):
         for heading, anchor in ANCHORS.items():
             self.assertEqual(anchor_of(heading), anchor, heading)
@@ -95,6 +98,8 @@ class AnchorTest(PagesBase):
 
 
 class LinkTest(PagesBase):
+    """Audit 0.1.10, A9: čo je odkaz a čo kód či komentár."""
+
     def test_code_spans(self):
         for body in ("``[x](nie.md) ` [y](nie.md)``", "```[x](nie.md)``` text", "`začiatok\n[x](nie.md)\nkoniec`",
                      "``a\n`[x](nie.md)`\nb``", "text `a` a `[x](nie.md)`"):
@@ -137,6 +142,8 @@ class LinkTest(PagesBase):
 
 
 class PagesSpeedTest(PagesBase):
+    """Audit 0.1.10, A11: čas nad patologickým riadkom je lineárny."""
+
     def test_pathological_lines_are_fast(self):
         def parse(body):
             self.put("wiki/topics/a.md", TOPIC_HEAD + body + "\n")
@@ -169,6 +176,129 @@ class PagesSpeedTest(PagesBase):
 
         for unit in ("`a\n", "``\n", "> `\n", "<!--\n", "<a id=x>\n", "a\n---\n", "- `\n", "[x](#nie)\n"):
             assert_linear(self, links, unit * 2500, unit * 20000, unit)
+
+
+class PagesRoundTest(Base):
+    """Audit 0.1.10, review A9, A11: komentáre, blok kódu na riadku zoznamu, číslovanie rovnakých nadpisov."""
+
+    def page(self, body):
+        self.put("wiki/topics/a.md", TOPIC_HEAD + body)
+        return Page(self.root, "wiki/topics/a.md")
+
+    def test_comments_are_linear(self):
+        for unit, tail in (("a <!-- ", "\n\n--> x"), ("a <!-- ", ""), ("`<!--` ", "\n\n-->"),
+                           ("a <!-- b --> ", "\n\n-->"),
+                           ("a <!--\n", "\n\n-->"), ("a <!--\n\n", "-->")):
+            small, large = ((unit * size)[:size] + tail for size in (50000, 400000))
+            assert_linear(self, lambda text: self.page(text).links(), small, large, (unit, tail))
+
+    def test_fence_on_a_list_line(self):
+        for body in ("- ```sh\n  [x](nie.md)\n  ```\n[y](ano.md)\n", "1. ~~~\n   [x](nie.md)\n   ~~~\n[y](ano.md)\n",
+                     "- - ```\n    [x](nie.md)\n    ```\n[y](ano.md)\n",
+                     "> * ```\n>   [x](nie.md)\n>   ```\n[y](ano.md)\n",
+                     "```\n- ```\n[x](nie.md)\n```\n[y](ano.md)\n"):
+            page = self.page(body + "## Koniec\n")
+            self.assertEqual([target for target, _pos in page.links()], ["ano.md"], body)
+            self.assertEqual([h[1] for h in page.headings], ["Koniec"], body)
+
+    def test_github_numbering(self):
+        self.assertEqual([h[2] for h in self.page("# A\n# A\n# A-1\n# A\n# A-1\n").headings],
+                         ["a", "a-1", "a-1-1", "a-2", "a-1-2"])
+        self.assertEqual([h[2] for h in self.page("# A-1\n# A\n# A\n").headings], ["a-1", "a", "a-2"])
+
+
+class LinkTargetTest(Base):
+    """Audit WS-R2: odkazy v `<…>`, zátvorky v ceste, %XX."""
+
+    def links_of(self, body):
+        self.put("wiki/topics/sklad.md", TOPIC_HEAD + "# Sklad\n\n" + body)
+        return [t for t, _pos in Page(self.root, "wiki/topics/sklad.md").links()]
+
+    def broken(self, body):
+        self.put("wiki/topics/sklad.md", TOPIC_HEAD + "# Sklad\n\n" + body)
+        return sorted(f.detail for f in self.findings() if f.code in ("broken-link", "broken-anchor"))
+
+    def test_link_with_a_nul_is_broken_not_a_crash(self):
+        """Python 3.12 na ceste s nulovým znakom spadne; súbor `a%00b.md` je iný súbor než cieľ odkazu."""
+        self.put("wiki/topics/a%00b.md", TOPIC_HEAD + "# X\n")
+        self.put("wiki/topics/n.md", TOPIC_HEAD + "# N\n[x](a%00b.md) [y](a%00b.md#k)\n"
+                 "[z](nie.md#k%00m) [q](#k%00m) [r](a%2500b.md#k%00m)\n")
+        self.assertEqual([(f.code, f.detail) for f in self.findings() if f.path == "wiki/topics/n.md"],
+                         [("broken-link", "a\0b.md"), ("broken-link", "a\0b.md#k"), ("broken-link", "nie.md#k\0m"),
+                          ("broken-anchor", "k\0m"), ("broken-anchor", "a%00b.md#k\0m")])
+        self.assertNotIn("\0", "".join(f.msg for f in self.findings()))
+        self.put("wiki/topics/n.md", TOPIC_HEAD + "# N\n<a id=\"k%00m\"></a>\n"
+                 "[q](#k%00m) [r](#k%2500m) [s](o.md#k%00m)\n")
+        self.put("wiki/topics/o.md", TOPIC_HEAD + "# O\n<a id=\"k%00m\"></a>\n")
+        found = [f for f in self.findings() if f.code == "broken-anchor"]
+        self.assertEqual([f.detail for f in found], ["k\0m", "o.md#k\0m"])
+        self.assertIn("kotva `#k%00m` na stránke nie je", found[0].msg)
+        self.assertNotIn("najbližšia je `#k%00m`", "".join(f.msg for f in found))      # rada by si protirečila
+
+    def test_known_link_with_a_nul_does_not_hide_a_literal_one(self):
+        for known, new in (("#k%00m", "#k%2500m"), ("a%00b.md", "a%2500b.md"), ("#k%2500m", "#k%00m")):
+            for link in (known, new):
+                self.put("wiki/topics/n.md", TOPIC_HEAD + "# N\n[x](%s)\n" % link)
+                self.build()
+                if link == known:
+                    self.wiki("check", "--update-baseline")
+                self.assertEqual(self.wiki("check")[0], 0 if link == known else 1, (known, new))
+
+    def test_targets_are_parsed_like_commonmark(self):
+        self.assertEqual(self.links_of("[a](<moja stránka.md>) [b](x_(y).md) [c](z.md \"titulok\") "
+                                       "[d](<w (1).md#kotva>) [e](a%20b.md) [f](<p%3Cq%3E.md>) [g](h.md 'tit')\n"),
+                         ["moja stránka.md", "x_(y).md", "z.md", "w (1).md#kotva", "a b.md", "p<q>.md", "h.md"])
+
+    def test_existing_targets_with_spaces_and_parentheses_are_valid(self):
+        for name in ("moja stránka.md", "x_(y).md", "a b.md", "w (1).md"):
+            self.put("wiki/topics/" + name, TOPIC_HEAD + "# Kotva\n")
+        body = ("[a](<moja stránka.md>) [b](x_(y).md) [c](a%20b.md) [d](<w (1).md#kotva>) [e](<w (1).md>)\n")
+        self.assertEqual(self.broken(body), [])
+        self.assertEqual(self.broken("[a](<chýba mi.md>)\n"), ["chýba mi.md"])
+        self.assertEqual(self.broken("[a](<w (1).md#nie>)\n"), ["w (1).md#nie"])
+
+    def test_build_links_with_spaces_pass_check(self):
+        self.put("wiki/topics/moja téma.md", TOPIC_HEAD + "# Téma\n")
+        self.build()
+        self.assertNotIn("broken-link", self.codes())
+
+
+class LinkTargetR2Test(Base):
+    """Audit WS-R2, review: cieľ odkazu: %XX, `\\` v `<…>`, titulky, lineárny čas."""
+
+    links_of = LinkTargetTest.links_of
+    broken = LinkTargetTest.broken
+
+    def test_percent_encoded_hash_and_colon_are_part_of_the_path(self):
+        for name in ("c#.md", "a:b.md"):
+            self.put("wiki/topics/" + name, TOPIC_HEAD + "# Kotva\n")
+        self.assertEqual(self.broken("[C#](c%23.md) [x](a%3Ab.md) [y](c%23.md#kotva)\n"), [])
+        self.assertEqual(self.broken("[x](a%3Ac.md)\n"), ["a:c.md"])
+        self.assertEqual(self.broken("[y](c%23.md#nie)\n"), ["c#.md#nie"])
+        self.assertEqual(self.broken("[z](d%23.md)\n"), ["d#.md"])
+
+    def test_scheme_is_detected_before_decoding(self):
+        self.assertEqual(self.broken("[w](https://example.org/a%23b) [m](mailto:x)\n"), [])
+
+    def test_angle_target_allows_backslash_escapes(self):
+        self.assertEqual(self.links_of("[a](<foo\\>bar.md>) [b](<x\\<y.md>)\n"), ["foo>bar.md", "x<y.md"])
+
+    def test_unclosed_angle_is_not_a_plain_target(self):
+        self.assertEqual(self.links_of("[a](<foo) [b](bar.md)\n"), ["bar.md"])
+
+    def test_spaces_inside_angle_are_kept(self):
+        self.assertEqual(self.links_of("[a](< x.md >)\n"), [" x.md "])
+
+    def test_titles_with_escaped_delimiters_and_nested_parentheses(self):
+        self.assertEqual(self.links_of('[a](x.md "tit \\" ulok") [b](y.md \'a\\\'b\') [c](z.md (p\\)q)) '
+                                       "[d](f_((1)).md)\n"),
+                         ["x.md", "y.md", "z.md", "f_((1)).md"])
+
+    def test_pathological_lines_stay_linear(self):
+        for head, unit in (("", "["), ("[a](", "x"), ("", "[a](x"), ("", "[a](<"), ("[a](", "("), ("", "[a](x \""),
+                           ("", "![a](x"), ("[a](<", "\\>"), ("[a](x \"", "\\\""), ("[a](", "((x)")):
+            small, large = (head + unit * count + "\n" for count in (2500, 20000))
+            assert_linear(self, self.links_of, small, large, (head, unit))
 
 
 if __name__ == "__main__":

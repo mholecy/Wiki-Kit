@@ -1,4 +1,5 @@
 """Príkazy na čítanie: find, tasks, questions, recent, drift, id."""
+import collections
 import datetime
 import difflib
 import errno
@@ -10,7 +11,7 @@ import unicodedata
 from . import build, schema
 from .pages import GENERATED, list_pages, load_pages, decision_id
 from .records import Records
-from .util import WikiError, git, natural_key, plural, read
+from .util import WikiError, git, natural_key, one_line, output_text, plural, printable, read
 
 FIND_ORDER = ("records", "decisions", "topics", "work", "sources", "checks", "")
 FIND_SKIP = ("archive", "views", "templates")
@@ -166,11 +167,11 @@ def find(cfg, term, everything=False, files_only=False, limit=5):
                    "check`); jej meno a aliasy som nehľadal" % rejected)
     out.extend("pozor: %s; mená a aliasy odtiaľ som nehľadal" % line for line in _alias_trouble(records))
     if everything:
-        out.extend("pozor: %s: %s" % (rel, build.lost_archive(rel)) for rel in build.lost_archives(cfg, records))
+        out.extend("pozor: %s: %s" % pair for pair in build.lost_archives(cfg, records))
     if skipped:
         out.append("preskočil som, čo sa nedá prečítať (priečinok bez práva čítania, súbor, ktorý nie je UTF-8 "
                    "text): %s (`wiki check` súbory vypíše)" % ", ".join(skipped))
-    return "\n".join(out)
+    return output_text(out)
 
 
 def _alias_trouble(records):
@@ -291,7 +292,7 @@ def _blocks_filter(cfg, records, value, items):
         trouble += _register_trouble(records.live[name]) + _register_trouble(records.archive[name], required=False)
     if value in known:
         return value
-    trouble += ["%s: %s" % (rel, build.lost_archive(rel)) for rel in build.lost_archives(cfg, records)]
+    trouble += ["%s: %s" % pair for pair in build.lost_archives(cfg, records)]
     raise _unknown("--blocks", value, "bránu ani ID", dict((ident, []) for ident in known), trouble)
 
 
@@ -411,7 +412,7 @@ def tasks(cfg, args):
                               _closed_hint(args.status, schema.TASK_CLOSED, args.all or args.open),
                               _missing(wanted, items, args.all)))
     out.extend(_notes(records, "tasks", args.all))
-    return "\n".join(out)
+    return output_text(out)
 
 
 def questions(cfg, args):
@@ -457,7 +458,7 @@ def questions(cfg, args):
                               _closed_hint(args.status, schema.QUESTION_CLOSED, args.all or args.open),
                               _missing(wanted, items, args.all)))
     out.extend(_notes(records, "questions", args.all))
-    return "\n".join(out)
+    return output_text(out)
 
 
 def _decision_pages(cfg):
@@ -516,107 +517,184 @@ def recent(cfg, count=15, include_work=False):
         shown += 1
         if shown >= count:
             break
-    return "\n".join(out) if out else "žiadne commity vo wiki/"
+    return output_text(out) if out else "žiadne commity vo wiki/"
 
 
 def _is_glob(path):
     return any(char in path for char in "*?[")
 
 
-def _in_tree(repo, rev, path, trees):
+def _in_tree(clone, rev, path):
     """Je cesta (súbor, priečinok alebo vzor ako `tools/*.py`) v strome daného commitu?
 
     Vzor sa číta rovnako ako v `git diff -- <vzor>`: `*` prejde aj cez lomku.
     """
-    if git(["cat-file", "-e", "%s:%s" % (rev, path.rstrip("/"))], repo, check=False).returncode == 0:
+    if git(["cat-file", "-e", "%s:%s" % (rev, path.rstrip("/"))], clone.path, check=False).returncode == 0:
         return True
     if not _is_glob(path):
         return False
-    if rev not in trees:
-        listing = git(["ls-tree", "-r", "--name-only", "-z", rev], repo, check=False)
-        trees[rev] = [name for name in listing.stdout.split("\0") if name]
-    return any(fnmatch.fnmatchcase(name, path) for name in trees[rev])
+    if rev not in clone.trees:
+        listing = git(["ls-tree", "-r", "--name-only", "-z", rev], clone.path, check=False)
+        clone.trees[rev] = [name for name in listing.stdout.split("\0") if name]
+    return any(fnmatch.fnmatchcase(name, path) for name in clone.trees[rev])
+
+
+CODE_KEYS = ("repo", "paths", "verified_at")
+# Položka `code`: repo (None = predvolené `repo` z wiki.yaml), cesty, commit, prečo sa nedá overiť (None = dá).
+CodeItem = collections.namedtuple("CodeItem", "repo paths at why")
 
 
 def _code_spec(spec):
-    """(cesty, verified_at), alebo dôvod, prečo sa hlavička `code` nedá overiť."""
-    if not isinstance(spec, dict):
-        return "`code` musí byť mapa s `paths` a `verified_at`; oprav hlavičku"
-    paths = spec.get("paths")
-    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
-        return "`code.paths` musí byť neprázdny zoznam ciest (text), napr. `paths: [src/sklad/]`; oprav `code.paths`"
-    at = spec.get("verified_at")
-    if isinstance(at, int) and not isinstance(at, bool):
-        at = str(at)                    # SHA zo samých číslic prečíta YAML ako číslo
-    if not isinstance(at, str) or not at.strip() or at.strip().startswith("-"):
-        return "`code.verified_at` musí byť commit vnoreného repa (SHA); oprav `code.verified_at`"
-    return [p.strip() for p in paths], at.strip()
+    """[CodeItem] z hlavičky `code` (mapa alebo zoznam máp), alebo dôvod, prečo sa nedá overiť. Hodnotí len tvar."""
+    items = [spec] if isinstance(spec, dict) else spec
+    if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
+        return "`code` musí byť mapa s `paths` a `verified_at`, alebo zoznam takých máp; oprav hlavičku"
+    out = []
+    for item in items:
+        unknown = [str(key) for key in item if key not in CODE_KEYS]
+        if unknown:
+            return "`code` má neznámy kľúč `%s` (povolené: %s); oprav hlavičku" % (
+                printable(unknown[0]), ", ".join("`%s`" % key for key in CODE_KEYS))
+        repo = item.get("repo")
+        if "repo" in item and not one_line(repo):
+            return ("`code.repo` musí byť neprázdny text v jednom riadku bez riadiacich znakov (`repo` alebo položka "
+                    "`repos` z wiki.yaml); oprav `code.repo`")
+        paths = item.get("paths")
+        if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+            return ("`code.paths` musí byť neprázdny zoznam ciest (text), napr. `paths: [src/sklad/]`; "
+                    "oprav `code.paths`")
+        if any("\0" in p for p in paths):       # iné riadiace znaky názov súboru mať smie; s týmto git ani nespustíš
+            return "`code.paths` má cestu s nulovým znakom; oprav `code.paths`"
+        at = item.get("verified_at")
+        if isinstance(at, int) and not isinstance(at, bool):
+            at = str(at)                # SHA zo samých číslic prečíta YAML ako číslo
+        if not isinstance(at, str) or not at.strip() or at.strip().startswith("-") or "\0" in at:
+            return "`code.verified_at` musí byť commit vnoreného repa (SHA); oprav `code.verified_at`"
+        out.append(CodeItem(repo.strip() if repo else None, [p.strip() for p in paths], at.strip(), None))
+    return out
+
+
+def code_targets(cfg, items):
+    """Položky z `_code_spec` proti wiki.yaml: ([CodeItem s doplneným repom], None), alebo ([], dôvod za celú tému)."""
+    allowed = [repo for repo in [cfg.repo] + cfg.repos if repo]
+    names = ", ".join("`%s`" % repo for repo in allowed)
+    out, seen = [], set()
+    for item in items:
+        repo = item.repo or cfg.repo
+        if repo in seen:
+            return [], ("%s; jedno repo má mať v `code` jednu položku" % (
+                "`code` má repo `%s` viackrát" % repo if repo else "viac položiek `code` nemá `repo`"))
+        seen.add(repo)
+        why = None
+        if repo is None:
+            why = "vo wiki.yaml nie je `repo`, doplň `code.repo`" + (" (povolené: %s)" % names if names else "")
+        elif repo not in allowed:
+            why = "`code.repo: %s` nie je vo wiki.yaml; %s" % (
+                repo, "povolené: " + names if names else "projekt nemá `repo` ani `repos`")
+        out.append(item._replace(repo=repo, why=why))
+    return out, None
 
 
 def drift(cfg):
     """Vráti (text, kód): 0 bez driftu, 1 drift, 2 nedá sa overiť."""
     pages = [p for p in load_pages(cfg) if p.section == "topics"]
     # Z chybnej hlavičky sa nedá zistiť ani to, či téma `code` má.
-    broken = "".join("\nNEOVERENÉ %s: %s" % (p.relpath, "; ".join(p.meta_problems))
-                     for p in sorted(pages, key=lambda p: p.relpath) if p.meta_problems)
-    text, code = _drift_topics(cfg, [p for p in pages if not p.meta_problems and p.meta.get("code") is not None])
-    return text + broken, max(code, 2 if broken else 0)
+    broken = ["NEOVERENÉ %s: %s" % (p.relpath, "; ".join(p.meta_problems))
+              for p in sorted(pages, key=lambda p: p.relpath) if p.meta_problems]
+    lines, code = _drift_topics(cfg, [p for p in pages if not p.meta_problems and p.meta.get("code") is not None])
+    # názvy stránok, `code`, `repo` aj text gitu: na riadiace znaky stačí jedno miesto
+    return output_text(lines + broken), max(code, 2 if broken else 0)
+
+
+class _Clone(object):
+    """Sledované repo: cesta, krátke SHA `HEAD` a prečo sa nedá čítať (`problem`, None = dá)."""
+
+    def __init__(self, cfg, name):
+        self.dot = name == "."
+        self.path = cfg.root if self.dot else os.path.join(cfg.root, name)
+        self.trees = {}         # commit -> súbory
+        self.head = None
+        self.problem = None
+        if not os.path.isdir(self.path):
+            self.problem = "repo `%s` tu nie je" % name
+            return
+        reason = ""
+        try:
+            top = git(["rev-parse", "--show-toplevel"], self.path, check=False)
+            head = git(["rev-parse", "--short", "HEAD"], self.path, check=False)
+            # priečinok bez vlastného .git by git čítal ako súčasť repa wiki okolo neho
+            if (top.returncode == 0 and head.returncode == 0
+                    and os.path.samefile(top.stdout.rstrip("\r\n"), self.path)):
+                self.head = head.stdout.strip()
+                return
+        except OSError:
+            pass
+        except WikiError as exc:        # priečinok bez práva na čítanie: git sa v ňom ani nespustí
+            reason = " (%s)" % exc
+        self.problem = ("koreň projektu nie je koreň git repozitára s aspoň jedným commitom" if self.dot
+                        else "`%s` nie je git repozitár alebo sa nedá čítať" % name) + reason
 
 
 def _drift_topics(cfg, topics):
+    """(riadky výstupu, kód ako v `drift`) za témy s čitateľnou hlavičkou."""
     if not topics:
-        return "žiadna téma nemá v hlavičke `code`", 0
-    if not cfg.repo:
-        return "vo wiki.yaml nie je `repo`, témy s `code` sa nedajú overiť", 2
-    repo = os.path.join(cfg.root, cfg.repo)
-    if not os.path.isdir(repo):
-        return "repo `%s` tu nie je; NEOVERENÉ" % cfg.repo, 2
-    top = git(["rev-parse", "--show-toplevel"], repo, check=False)
-    head = git(["rev-parse", "--short", "HEAD"], repo, check=False)
-    # priečinok bez vlastného .git by git čítal ako súčasť repa wiki okolo neho
-    if (top.returncode != 0 or head.returncode != 0
-            or os.path.realpath(top.stdout.strip()) != os.path.realpath(repo)):
-        return "`%s` nie je git repozitár alebo sa nedá čítať; NEOVERENÉ" % cfg.repo, 2
-    out = ["repo %s @ %s" % (cfg.repo, head.stdout.strip())]
-    code = 0
-    trees = {}
+        return ["žiadna téma nemá v hlavičke `code`"], 0
+    plan = []           # (stránka, položky, dôvod za celú tému)
+    several = not cfg.repo and bool(cfg.repos)      # inak výstup ako s jediným repom
     for page in sorted(topics, key=lambda p: p.relpath):
-        spec = _code_spec(page.meta["code"])
-        if isinstance(spec, str):
-            out.append("NEOVERENÉ %s: %s" % (page.relpath, spec))
-            code = max(code, 2)
+        items = _code_spec(page.meta["code"])
+        if isinstance(items, str):
+            plan.append((page, [], items))
             continue
-        paths, at = spec
-        resolved = git(["rev-parse", "--verify", "--quiet", at + "^{commit}"], repo, check=False)
-        sha = resolved.stdout.strip()
-        if resolved.returncode != 0 or not sha:
-            out.append("NEOVERENÉ %s: commit %s v klone nie je; dorovnaj klon" % (page.relpath, at))
-            code = max(code, 2)
-            continue
-        ancestor = git(["merge-base", "--is-ancestor", sha, "HEAD"], repo, check=False)
-        if ancestor.returncode != 0:
-            why = ("klon je starší než %s alebo je na inej vetve; dorovnaj klon" % at if ancestor.returncode == 1
-                   else "git merge-base zlyhal (%s)" % " ".join(ancestor.stderr.split()))
-            out.append("NEOVERENÉ %s: %s" % (page.relpath, why))
-            code = max(code, 2)
-            continue
-        missing = [p for p in paths if not _in_tree(repo, sha, p, trees) and not _in_tree(repo, "HEAD", p, trees)]
-        if missing:
-            what = "; ".join(
-                ("vzoru `%s` v repe nič nezodpovedá" if _is_glob(p) else "cesta `%s` v repe nie je") % p
-                for p in missing)
-            out.append("NEOVERENÉ %s: %s ani na %s, ani na HEAD; oprav `code.paths`" % (page.relpath, what, at))
-            code = max(code, 2)
-            continue
-        diff = git(["diff", "--name-only", sha, "HEAD", "--"] + paths, repo, check=False)
-        if diff.returncode != 0:
-            out.append("NEOVERENÉ %s: git diff zlyhal (%s)" % (page.relpath, " ".join(diff.stderr.split())))
-            code = max(code, 2)
-            continue
-        files = [f for f in diff.stdout.split("\n") if f]
-        if files:
-            out.append("DRIFT %s: od %s sa zmenilo %s" % (page.relpath, at, ", ".join(files)))
-            code = max(code, 1)
-        else:
-            out.append("ok %s (od %s bez zmeny)" % (page.relpath, at))
-    return "\n".join(out), code
+        several = several or any(item.repo not in (None, cfg.repo) for item in items)
+        plan.append((page,) + code_targets(cfg, items))
+    if not several and not cfg.repo:
+        return ["vo wiki.yaml nie je `repo`, témy s `code` sa nedajú overiť"], 2
+    used = set(item.repo for _page, items, _why in plan for item in items if not item.why)
+    clones = dict((name, _Clone(cfg, name)) for name in [cfg.repo] + cfg.repos
+                  if name and (name in used or not several and name == cfg.repo))
+    if not several and clones[cfg.repo].problem:
+        return ["%s; NEOVERENÉ" % clones[cfg.repo].problem], 2
+    out = ["repo %s @ %s" % (name, clone.head) for name, clone in clones.items() if not clone.problem]
+    code = 0
+    for page, items, problem in plan:
+        if problem:
+            out.append("NEOVERENÉ %s: %s" % (page.relpath, problem))
+            code = 2
+        for item in items:
+            why = item.why or clones[item.repo].problem
+            status, text = (2, why) if why else _drift_item(clones[item.repo], item)
+            label = page.relpath if item.repo in (None, cfg.repo) else "%s [%s]" % (page.relpath, item.repo)
+            out.append(("ok %s (%s)", "DRIFT %s: %s", "NEOVERENÉ %s: %s")[status] % (label, text))
+            code = max(code, status)
+    return out, code
+
+
+def _drift_item(clone, item):
+    """(0 bez zmeny | 1 drift | 2 neoverené, text) jednej položky `code` v repe, ktoré sa dá čítať."""
+    repo, at = clone.path, item.at
+    again = "over tému znova a nastav nový `verified_at`"
+    resolved = git(["rev-parse", "--verify", "--quiet", at + "^{commit}"], repo, check=False)
+    sha = resolved.stdout.strip()
+    if resolved.returncode != 0 or not sha:
+        return 2, ("commit %s v repe nie je (rebase alebo amend?); %s" % (at, again) if clone.dot
+                   else "commit %s v klone nie je; dorovnaj klon" % at)
+    ancestor = git(["merge-base", "--is-ancestor", sha, "HEAD"], repo, check=False)
+    if ancestor.returncode == 1:
+        return 2, ("commit %s nie je predkom HEAD (rebase, amend alebo iná vetva); %s" % (at, again) if clone.dot
+                   else "klon je starší než %s alebo je na inej vetve; dorovnaj klon" % at)
+    if ancestor.returncode != 0:
+        return 2, "git merge-base zlyhal (%s)" % " ".join(ancestor.stderr.split())
+    missing = [p for p in item.paths if not _in_tree(clone, sha, p) and not _in_tree(clone, "HEAD", p)]
+    if missing:
+        what = "; ".join(
+            ("vzoru `%s` v repe nič nezodpovedá" if _is_glob(p) else "cesta `%s` v repe nie je") % p
+            for p in missing)
+        return 2, "%s ani na %s, ani na HEAD; oprav `code.paths`" % (what, at)
+    diff = git(["diff", "--name-only", sha, "HEAD", "--"] + item.paths, repo, check=False)
+    if diff.returncode != 0:
+        return 2, "git diff zlyhal (%s)" % " ".join(diff.stderr.split())
+    files = [f for f in diff.stdout.split("\n") if f]
+    if files:
+        return 1, "od %s sa zmenilo %s" % (at, ", ".join(files))
+    return 0, "od %s bez zmeny" % at

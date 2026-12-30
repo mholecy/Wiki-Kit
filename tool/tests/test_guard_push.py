@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Audit 0.1.10, C1, C2, C3, C7, C13: hook `pre-push` stráže.
+"""Hook `pre-push` stráže.
 
 Vygenerovaný skript sa púšťa priamo: riadky refov dostane na stdin, vzdialené refy robí `git update-ref`.
 Do klonu sa nič nenasadzuje a nič sa nepushuje.
-Spustenie: cd tool/tests && python3 -m unittest test_audit_c_push -v"""
+
+Spustenie: cd tool/tests && python3 -m unittest test_guard_push -v
+"""
 import os
 import re
 import shutil
@@ -91,7 +93,8 @@ class ScriptBase(CloneBase):
 
 
 class PushRangeTest(ScriptBase):
-    """C1, C2: odchádzajú commity, ktoré vzdialený repozitár ešte nemá; čo sa nedá zistiť, push zastaví."""
+    """Audit 0.1.10, C1, C2: odchádzajú commity, ktoré vzdialený repozitár ešte nemá; čo sa nedá zistiť, push
+    zastaví."""
 
     def test_colleague_commits_from_merged_remote_branch_do_not_block(self):
         base = self.save("a.md", "a\n")
@@ -161,7 +164,7 @@ class PushRangeTest(ScriptBase):
 
 
 class PushContentTest(ScriptBase):
-    """C3: obsah a názvy súborov v odchádzajúcich commitoch."""
+    """Audit 0.1.10, C3: obsah a názvy súborov v odchádzajúcich commitoch."""
 
     def setUp(self):
         super(PushContentTest, self).setUp()
@@ -266,7 +269,7 @@ class PushContentTest(ScriptBase):
 
 
 class PushTagTest(ScriptBase):
-    """C7: správa anotovanej značky ide von rovnako ako správa commitu."""
+    """Audit 0.1.10, C7: správa anotovanej značky ide von rovnako ako správa commitu."""
 
     def tag(self, name, message, *extra):
         self.git("tag", "-a", name, "-m", message, *extra)
@@ -293,7 +296,7 @@ class PushTagTest(ScriptBase):
 
 
 class PosixTest(ScriptBase):
-    """C13: skripty sú POSIX sh; rovnako dopadnú v `sh` aj v `dash`."""
+    """Audit 0.1.10, C13: skripty sú POSIX sh; rovnako dopadnú v `sh` aj v `dash`."""
 
     def test_same_result_in_every_shell(self):
         shells = [s for s in ("sh", "dash", "bash") if shutil.which(s)]

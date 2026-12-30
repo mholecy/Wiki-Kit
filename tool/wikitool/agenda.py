@@ -9,7 +9,7 @@ from .org import Org
 from .pages import Page, decision_id, list_pages
 from .query import match_people, similar
 from .records import Records, person_forms
-from .util import WikiError, natural_key, plural
+from .util import WikiError, natural_key, output_text, plural
 
 GROUPS = ("Dlží", "Čaká sa naňho", "Spolupracuje", "Zháňa odpoveď", "Rozhoduje")
 
@@ -186,7 +186,7 @@ def run(cfg, term, org_path=None, verbose=False, today=None):
     total = sum(len(rows) for rows in groups.values())
     out.append("")
     out.append("-- spolu %d%s" % (total, ": %s" % counts if counts else ""))
-    return "\n".join(out), 0 if loaded else 1
+    return output_text(out), 0 if loaded else 1
 
 
 def _open_decisions(cfg):

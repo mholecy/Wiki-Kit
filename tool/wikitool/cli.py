@@ -6,7 +6,13 @@ import shlex
 import sys
 
 from . import agenda, build, check, config, hooks, invariants, org, query, schema, scaffold
-from .util import WikiError, plural, read, unreadable_reason
+from .util import WikiError, output_line, output_text, plural, read, unreadable_reason
+
+
+def say(text, file=None):
+    """Jediné miesto, kde nástroj vypisuje: cesta, argument či chyba systému nesmie ovládať terminál (B-20). Nové
+    riadky v texte ostanú; hodnotu, ktorá má ostať v jednom, ošetrí `output_line` ten, kto riadok skladá."""
+    print(output_text(text.split("\n")), file=file)
 
 
 def _cfg(args):
@@ -40,8 +46,8 @@ def cmd_build(args):
     cfg = _cfg(args)
     changed = build.run(cfg)
     for rel in changed:
-        print("zapísané %s" % rel)
-    print("build hotový, zmenených súborov: %d" % len(changed))
+        say("zapísané %s" % rel)
+    say("build hotový, zmenených súborov: %d" % len(changed))
     return 0
 
 
@@ -51,61 +57,62 @@ def cmd_check(args):
     findings = check.Checker(cfg, today=today).run(staged=args.staged)
     if args.update_baseline:
         count = check.save_baseline(cfg, findings)
-        print("baseline zapísaný: %s v %s" % (plural(count, "známy nález", "známe nálezy", "známych nálezov"),
-                                              check.BASELINE))
+        say("baseline zapísaný: %s v %s" % (plural(count, "známy nález", "známe nálezy", "známych nálezov"),
+                                            check.BASELINE))
         if check.not_stored(findings):
-            print(check.not_stored(findings))
+            say(check.not_stored(findings))
         return 0
     known = check.load_baseline(cfg)
     fresh = [f for f in findings if f.key not in known]
     if args.changed:
-        files = check.changed_files(cfg)
-        if files is None:
-            print("pozor: git status zlyhal, kontrolujem všetko", file=sys.stderr)
+        unchanged = check.unchanged_files(cfg)
+        if unchanged is None:
+            say("pozor: git status zlyhal, kontrolujem všetko", file=sys.stderr)
         else:
-            fresh = [f for f in fresh if not f.local or f.path in files]
+            fresh = [f for f in fresh if not (f.local and unchanged(f.path))]
     errors = [f for f in fresh if f.level == "error"]
     warnings = [f for f in fresh if f.level == "warning"]
     for finding in errors:
-        print(finding.render())
+        say(finding.render())
     if not args.quiet:
         for finding in warnings:
-            print(finding.render())
+            say(finding.render())
     else:
-        for line in (check.org_summary(warnings), check.immutable_summary(warnings)):
+        for line in (check.org_summary(warnings), check.immutable_summary(warnings),
+                     check.unverified_summary(warnings)):
             if line:
-                print(line)
+                say(output_line(line))
     hidden = len(findings) - len([f for f in findings if f.key not in known])
     tail = ", známych z baseline skrytých: %d" % hidden if hidden else ""
     summary = "wiki check: chýb %d, upozornení %d%s" % (len(errors), len(warnings), tail)
     if errors or not args.quiet:
-        print(summary)
+        say(summary)
     return 1 if errors else 0
 
 
 def cmd_find(args):
-    print(query.find(_cfg(args), args.term, everything=args.all, files_only=args.files, limit=args.limit))
+    say(query.find(_cfg(args), args.term, everything=args.all, files_only=args.files, limit=args.limit))
     return 0
 
 
 def cmd_tasks(args):
-    print(query.tasks(_cfg(args), args))
+    say(query.tasks(_cfg(args), args))
     return 0
 
 
 def cmd_questions(args):
-    print(query.questions(_cfg(args), args))
+    say(query.questions(_cfg(args), args))
     return 0
 
 
 def cmd_invariants(args):
     cfg = _cfg(args)
     if not args.grade:
-        print(invariants.questions(cfg))
+        say(invariants.questions(cfg))
         return 0
     today = _today(args, datetime.date.today())
     text, code = invariants.grade(cfg, args.grade, today)
-    print(text)
+    say(text)
     return code
 
 
@@ -118,36 +125,36 @@ def cmd_agenda(args):
         cfg = None          # s --org sa agenda smie spustiť odkiaľkoľvek
     today = _today(args)
     text, code = agenda.run(cfg, args.slug, org_path=args.org, verbose=args.verbose, today=today)
-    print(text)
+    say(text)
     return code
 
 
 def cmd_id(args):
-    print(query.next_id(_cfg(args), args.prefix))
+    say(query.next_id(_cfg(args), args.prefix))
     return 0
 
 
 def cmd_recent(args):
-    print(query.recent(_cfg(args), count=args.count, include_work=args.work))
+    say(query.recent(_cfg(args), count=args.count, include_work=args.work))
     return 0
 
 
 def cmd_drift(args):
     text, code = query.drift(_cfg(args))
-    print(text)
+    say(text)
     return code
 
 
 def cmd_schema(args):
     names = list(schema.REGISTERS) + list(schema.PAGES)
     if not args.name:
-        print("registre: %s\nstránky:  %s\npoužitie: wiki schema <názov>" % (
+        say("registre: %s\nstránky:  %s\npoužitie: wiki schema <názov>" % (
             ", ".join(schema.REGISTERS), ", ".join(schema.PAGES)))
         return 0
     text = schema.describe(args.name)
     if text is None:
         raise WikiError("neznáma schéma `%s`; poznám: %s" % (args.name, ", ".join(names)))
-    print(text)
+    say(text)
     return 0
 
 
@@ -157,7 +164,7 @@ TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 def _hooks_refused(exc, cfg, command):
     """Zápis hookov zamietnutý: jedna veta a presný príkaz pre vlastníka, kód 1 (nie traceback)."""
     line = " ".join(shlex.quote(part) for part in [TOOL, "--root", cfg.root] + command)
-    print("wiki: %s; spusti sám v termináli (mimo sandboxu agenta):\n    %s" % (exc, line), file=sys.stderr)
+    say("wiki: %s; spusti sám v termináli (mimo sandboxu agenta):\n    %s" % (exc, line), file=sys.stderr)
     return 1
 
 
@@ -169,10 +176,11 @@ def cmd_guard(args):
         except hooks.HookWriteError as exc:
             return _hooks_refused(exc, cfg, ["guard-repo", os.path.abspath(args.clone), "--install"]
                                   + (["--force"] if args.force else []))
-        print("stráž nasadená do %s (zmenené hooky: %s)" % (args.clone, ", ".join(changed) or "žiadne, boli aktuálne"))
+        say("stráž nasadená do %s (zmenené hooky: %s)" % (
+            output_line(args.clone), ", ".join(changed) or "žiadne, boli aktuálne"))
         return 0
     ok, lines = hooks.guard_status(cfg, args.clone)
-    print("\n".join(lines))
+    say("\n".join(lines))
     return 0 if ok else 1
 
 
@@ -182,7 +190,7 @@ def cmd_hooks(args):
         changed = hooks.install_own(cfg, force=args.force)
     except hooks.HookWriteError as exc:
         return _hooks_refused(exc, cfg, ["hooks"] + (["--force"] if args.force else []))
-    print("hooky wiki nasadené (zmenené: %s)" % (", ".join(changed) or "žiadne, boli aktuálne"))
+    say("hooky wiki nasadené (zmenené: %s)" % (", ".join(changed) or "žiadne, boli aktuálne"))
     return 0
 
 
@@ -196,7 +204,7 @@ def cmd_hook(args):
         raise WikiError("správa commitu %s: %s" % (args.file, unreadable_reason(exc))) from None
     problems = hooks.check_commit_message(cfg, message, author_email=hooks.author_email(cfg))
     for problem in problems:
-        print("commit odmietnutý: %s" % problem, file=sys.stderr)
+        say("commit odmietnutý: %s" % problem, file=sys.stderr)
     return 1 if problems else 0
 
 
@@ -206,46 +214,59 @@ def cmd_init(args):
     if args.adopt:
         if not result.ok:
             for note in result.notes:
-                print("wiki: %s" % note, file=sys.stderr)
+                say("wiki: %s" % note, file=sys.stderr)
             return 1
-        print("wiki prevzatá v %s" % result.target)
+        say("wiki prevzatá v %s" % output_line(result.target))
         for note in result.notes:
-            print(note if note.startswith((" ", "ďalej")) else "- %s" % note)
+            say(note if note.startswith((" ", "ďalej")) else "- %s" % note)
         return 0
-    print("wiki založená v %s" % result.target)
+    say("wiki založená v %s" % output_line(result.target))
     for note in result.notes:
-        print("- %s" % note)
-    print("- ďalej: doplň popis projektu v CLAUDE.md, brány a domény vo wiki/wiki.yaml, ľudí v records/people.yaml")
+        say("- %s" % note)
+    say("- ďalej: doplň popis projektu v CLAUDE.md, brány a domény vo wiki/wiki.yaml, ľudí v records/people.yaml")
     if not result.ok:
-        print("wiki: projekt je založený, ale prvý commit sa nepodaril; pozri vyššie", file=sys.stderr)
+        say("wiki: projekt je založený, ale prvý commit sa nepodaril; pozri vyššie", file=sys.stderr)
     return 0 if result.ok else 1
 
 
 def cmd_init_org(args):
     target, notes, ok = org.init_org(args.path, email=args.email)
-    print("org vrstva založená v %s" % target)
+    say("org vrstva založená v %s" % output_line(target))
     for note in notes:
-        print("- %s" % note)
+        say("- %s" % note)
     return 0 if ok else 1
 
 
 def cmd_upgrade(args):
     for note in scaffold.upgrade(_cfg(args), kit=args.kit, finish=args.finish,
                                  allow_downgrade=args.allow_downgrade):
-        print("- %s" % note)
+        say("- %s" % note)
     return 0
 
 
 def cmd_version(args):
-    print(scaffold.version())
+    say(scaffold.version())
     return 0
 
 
 IDS_HELP = "jedno alebo viac ID: `--id A1 A2`, `--id A1,A2` alebo `--id A1 --id A2`"
 
 
+class _Parser(argparse.ArgumentParser):
+    """Nápovedu vypíše tak, aby chybu zápisu videl `main`. Novší `argparse` ju zahodí a pri výstupe bez
+    vyrovnávacej pamäte (PYTHONUNBUFFERED) by `wiki --help` do zavretej rúry či na plný disk skončilo kódom 0."""
+    def print_help(self, file=None):
+        out = file or sys.stdout or sys.stderr      # None: spustené so zatvoreným deskriptorom
+        if out is not None:
+            out.write(self.format_help())
+
+    def error(self, message):
+        """Chyba argumentu opakuje, čo človek zadal; až tu, lebo novší `argparse` hlášku sám zafarbí."""
+        super(_Parser, self).error(output_line(message))
+
+
 def parser():
-    top = argparse.ArgumentParser(prog="wiki", description="Nástroj na vedenie projektovej wiki.")
+    top = _Parser(prog="wiki", description="Nástroj na vedenie projektovej wiki.")
     top.add_argument("--root", help="koreň projektu (predvolene sa hľadá `wiki/wiki.yaml` od aktuálneho priečinka)")
     sub = top.add_subparsers(dest="command", metavar="<príkaz>")
 
@@ -409,7 +430,7 @@ def main(argv=None):
         return 130
     except OSError as exc:
         _drop_output()
-        print("wiki: %s; príkaz som nedokončil" % _os_error(exc), file=sys.stderr)
+        say("wiki: %s; príkaz som nedokončil" % output_line(_os_error(exc)), file=sys.stderr)
         return 2
 
 
@@ -422,5 +443,5 @@ def _run(argv):
     try:
         return args.func(args)
     except WikiError as exc:
-        print("wiki: %s" % exc, file=sys.stderr)
+        say("wiki: %s" % exc, file=sys.stderr)
         return exc.code

@@ -9,7 +9,7 @@ import re
 import yaml
 
 from . import schema
-from .util import natural_key, read, unreadable_reason
+from .util import natural_key, one_line, read, unreadable_reason
 
 LIST_KINDS = ("slugs", "refs", "links", "paths", "rootpaths", "strs", "items")
 BLOCK_LIST_KINDS = ("items",)
@@ -40,6 +40,14 @@ class _StrictLoader(yaml.SafeLoader):
             return super(_StrictLoader, self).construct_object(node, deep)
         except _VALUE_ERRORS as exc:
             raise yaml.constructor.ConstructorError(None, None, _value_error(exc), node.start_mark) from None
+
+    def scan_flow_scalar_non_spaces(self, double, start_mark):
+        """Znak mimo rozsahu Unicode (`"\\U00110000"`) dá scanner priamo do `chr()`. Druh výnimky aj jej text
+        závisia od verzie Pythonu, preto vetu dostane tu, kde iná príčina nie je, a aj s riadkom."""
+        try:
+            return super(_StrictLoader, self).scan_flow_scalar_non_spaces(double, start_mark)
+        except (OverflowError, ValueError):
+            raise yaml.scanner.ScannerError(None, None, "hodnota je mimo rozsahu", self.get_mark()) from None
 
     def construct_scalar(self, node):
         """Dvojicu náhradných znakov z JSON (`\\ud83d\\ude00`) spojí na jeden znak; samotný náhradný znak
@@ -250,6 +258,15 @@ def to_date(value):
     return None
 
 
+def _code_ok(item):
+    return (isinstance(item, dict) and set(item) <= {"repo", "paths", "verified_at"}
+            and isinstance(item.get("paths"), list) and bool(item["paths"])
+            and all(isinstance(p, str) for p in item["paths"])
+            and isinstance(item.get("verified_at"), str) and bool(item["verified_at"])
+            and not any("\0" in text for text in item["paths"] + [item["verified_at"]])
+            and ("repo" not in item or one_line(item["repo"])))
+
+
 def validate_fields(fields, data):
     """Skontroluje typy a povinnosť polí. Vráti (normalizovaná mapa, zoznam viet)."""
     problems = []
@@ -304,14 +321,11 @@ def validate_fields(fields, data):
                 continue
             out[field.name] = [v.strip() for v in raw]
         elif kind == "code":
-            ok = (isinstance(raw, dict) and set(raw) <= {"paths", "verified_at"}
-                  and isinstance(raw.get("paths"), list) and raw.get("paths")
-                  and all(isinstance(p, str) for p in raw["paths"])
-                  and isinstance(raw.get("verified_at"), str) and raw.get("verified_at"))
-            if not ok:
-                problems.append("`code` musí byť {paths: [cesty v repe], verified_at: \"<commit>\"}")
+            if not all(_code_ok(item) for item in (raw if isinstance(raw, list) else [raw])):
+                problems.append("`code` musí byť {paths: [cesty v repe], verified_at: \"<commit>\"}, pri inom repe aj "
+                                "s `repo: <položka z repos>`, alebo zoznam takých máp")
                 continue
-            out[field.name] = {"paths": list(raw["paths"]), "verified_at": raw["verified_at"]}
+            out[field.name] = raw
         elif kind == "review":
             ok = isinstance(raw, dict) and set(raw) <= {"state", "by"} and raw.get("state") in schema.REVIEW_STATE
             if not ok:

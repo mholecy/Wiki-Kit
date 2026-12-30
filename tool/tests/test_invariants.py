@@ -7,11 +7,13 @@ import os
 import shutil
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from support import Base, sh, yaml  # noqa: E402
+from support import KIT, Base, put_bytes, sh, yaml  # noqa: E402
 
-from wikitool.util import read, write  # noqa: E402
+from wikitool import config, invariants  # noqa: E402
+from wikitool.util import WikiError, read, write  # noqa: E402
 
 
 INVARIANTS = """\
@@ -264,6 +266,57 @@ class InvariantsTest(Base):
                      good.replace("'abc1234'", "[a]")):
             self.put("wiki/checks/last-audit.yaml", text)
             self.assertEqual(self.codes("error"), ["last-audit"], text)
+
+
+class MustContainTest(unittest.TestCase):
+    """0.1.13: v odpovedi musia byť všetky kmene z `must_contain`; šablóna to hovorí rovnako ako kód."""
+
+    def test_judge_needs_every_stem(self):
+        item = {"id": "I-01", "must_contain": ["cloud", "záloh"]}
+        self.assertEqual(invariants.judge(item, "Sklad beží v cloude."), ["chýba `záloh`"])
+        self.assertEqual(invariants.judge(item, "Beží v cloude, zálohy sú inde."), [])
+
+    def test_template_says_all(self):
+        text = read(os.path.join(KIT, "template", "wiki", "checks", "invariants.yaml"))
+        self.assertNotIn("must_contain (aspoň jeden)", text)
+        self.assertIn("must_contain (v odpovedi musia byť všetky; uveď aspoň jeden)",
+                      " ".join(text.replace("\n#", " ").split()))
+
+
+INVARIANT = ("- id: I-001\n  question: \"Kde beží sklad?\"\n  must_contain: [cloud]\n"
+             "  reviewed: 2026-01-01\n")
+
+
+class InvariantsUnreadableTest(Base):
+    """Audit WS-R2, B7: nečitateľné súbory invariantov bez tracebacku."""
+
+    def test_invariants_not_utf8_is_a_wiki_error(self):
+        put_bytes(self, invariants.INVARIANTS, b"- id: I-001\n  question: \"\xff\xfe\"\n")
+        with self.assertRaises(WikiError):
+            invariants.load(config.load(self.root))
+        code, out = self.wiki("invariants")
+        self.assertEqual(code, 2, out)
+        self.assertIn(invariants.INVARIANTS, out)
+        self.assertNotIn("Traceback", out)
+
+    def test_previous_audit_is_read_once(self):
+        self.put(invariants.INVARIANTS, INVARIANT)
+        answers = os.path.join(self.tmp, "odpovede.yaml")
+        write(answers, "I-001: \"v cloude\"\n")
+        cfg = config.load(self.root)
+        with mock.patch.object(invariants, "_head", return_value="abc1234"):
+            invariants.grade(cfg, answers, datetime.date(2026, 1, 10))
+        calls = []
+        real = invariants.read
+
+        def counting(path):
+            calls.append(path)
+            return real(path)
+        with mock.patch.object(invariants, "read", counting):
+            previous, warning = invariants._previous_commit(cfg, datetime.date(2026, 1, 11))
+        self.assertEqual((previous, warning), ("abc1234", None))
+        self.assertEqual(len([c for c in calls if c.endswith("last-audit.yaml")]), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

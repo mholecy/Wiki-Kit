@@ -118,6 +118,20 @@ Audit pred zverejnením kitu (testy, koncept, chyby a výkon, pripravenosť repa
 - **Bez nových závislostí.** PyYAML ostáva pribalený (`tool/vendor`), Python 3.9 ostáva minimum; CI beží na Linuxe a macOS s 3.9 a 3.12.
 - **Testy** sú rozdelené podľa oblastí so spoločným `support.py`; staršie kity (0.1.5–0.1.7) sú fixtures namiesto `git archive`, takže testy nezávisia od histórie repa. Kontraktové testy overujú, že dokumentované príkazy, prepínače a kódy nálezov existujú.
 
+## Verzia 0.1.13
+Projekt mal sledovaný kód aj priamo v repe wiki a originály zdrojov v `docs/`, kde majú ostať. Rozhodnutia:
+- **`repos` je zoznam v konfigurácii**, nie voľná cesta v hlavičke témy: preklep v `code.repo` sa ohlási, aj keď klon na stroji nie je. `repo` ostáva predvolené, takže doterajšie hlavičky aj výstup `drift` platia bez zmeny.
+- **Tvar `code` číta jedna funkcia pre `check` aj `drift`** (`_code_spec`), súlad s konfiguráciou druhá (`code_targets`). Neznámy kľúč je chyba: `{rep: sluzba}` by sa inak potichu overil proti predvolenému repu.
+- **`.` platí len pre projekt, ktorý je koreňom git repozitára.** Podpriečinok väčšieho repa by miešal cesty projektu a repa a nik ho nepotrebuje.
+- **`raw_dirs` je výslovný zoznam**, nie „čokoľvek v projekte“: určuje, kde sa hľadajú e-maily a telefóny.
+- **Cesty z gitu sa v `--staged` porovnávajú v NFC a bez ohľadu na veľkosť písmen,** v `raw/` a `wiki/` rovnako ako v `raw_dirs`: index na macOS môže mať priečinok zapísaný inak než disk a presné porovnanie by únik prepustilo. Platí to aj na disku, kde je `Raw/` naozaj iný priečinok: u kolegu na macOS to bude `raw/` a únik sa nevráti. Nález z indexu dostane cestu z disku, aby platil baseline, len keď disk obe cesty nerozlišuje a v indexe je jediný taký záznam; inak ostane pod cestou z indexu, lebo dvojité hlásenie je menšie zlo než skrytý únik. Pole `raw:` ostáva presné, taký odkaz by inde nikam neviedol.
+- **Obsah z indexu sa preskočí, len keď je rovnaký ako na disku a sken disku na ten súbor naozaj narazil.** Samotná zhoda nestačí: za symlinkom na priečinok sa súbor otvorí, ale sken doň nevojde.
+- **Cieľ symlinku je obsah commitu,** preto sa prehľadá, aj keď symlink stojí namiesto celého `raw/`; cesta cloudového priečinka nesie adresu účtu. Názvy súborov sa neprehľadávajú.
+- **Kde je projekt v podpriečinku väčšieho repa, sa neháda z názvov** (`RepoPlace`): s GIT_DIR, ktoré git nastaví hooku vo worktree či pri oddelenom git priečinku, by git za koreň vzal priečinok projektu a každá cesta by vypadla z rozsahu skenu. Koreň je priečinok, ktorého `.git` je práve GIT_DIR, inak jediný, od ktorého git aspoň jeden súbor z indexu pozná ako nezmenený (`git diff-files`). Index si pamätá číslo súboru na disku (inode), preto nevyhrá ani kópia s rovnakými názvami a obsahom; počítanie názvov, ktoré na disku sú, ju rozlíšiť nevedelo. Presunutý súbor si inode nechá, preto koreň neurčí, keď od neho chýba súbor projektu, ktorý od iného priečinka na disku je. Keď sa to zistiť nedá, commit sa zastaví a hláška poradí riadok do hooku.
+- **`immutable` v `raw_dirs` platí len pre odkazované súbory**, lebo `docs/` obsahuje aj živé dokumenty. Odkazy sa čítajú zo stránok v `HEAD`: originál sa smie upraviť v tom istom commite, v ktorom vzniká jeho stránka.
+- **Chyby `raw_dirs` majú vlastný kód `raw-dirs`**, ktorý baseline neskryje; skrytá chyba by vypla sken priečinka bez stopy. Známy limit: preklep v samotnom kľúči (`raw_dir`) je bežná chyba `config` a tú baseline skryť vie.
+- **`must_contain` ostáva „všetky“**, opravil sa komentár v šablóne, nie kód.
+
 ## Verzia 0.1.12
 Architektonická review nad 0.1.11 a opravy chýb, ktoré našla. Rozhodnutia:
 - **Veľké refaktory sa nerobia.** Päť kandidátov dostalo nezávislý verdikt a každý skončil malým rezom: pravidlá sa medzi príkazmi líšia zámerne a spoločný modul by mal toľko prepínačov, koľko ušetrí riadkov. Dôvody a čo by verdikt zmenilo, sú v `BACKLOG.md`.

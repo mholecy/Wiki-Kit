@@ -4,16 +4,19 @@
 Spustenie: cd tool/tests && python3 -m unittest test_check -v"""
 import datetime
 import os
+import re
 import shutil
 import sys
+import unicodedata
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from support import EMAIL, GATES, KIT, PEOPLE, TODAY, TOOL, TOPIC_HEAD, WORK_HEAD, Base, sh  # noqa: E402
 
 from wikitool import build, check, config, hooks, scaffold  # noqa: E402
 from wikitool.pages import anchor_of  # noqa: E402
-from wikitool.util import read, write  # noqa: E402
+from wikitool.util import Finding, read, write  # noqa: E402
 
 
 class PageTest(Base):
@@ -492,6 +495,189 @@ class BriefGateTest(Base):
                       "otázky, ktoré ju držia: priamo 2, cez úlohy 3\n", brief)
         self.assertIn("- **brana-b** Druhé nasadenie — otvorené · otvorené úlohy 1 (s prioritou 1: 0) · "
                       "otázky, ktoré ju držia: priamo 1, cez úlohy 1\n", brief)
+
+
+class ChangedTest(Base):
+    """`--changed` skryje len nález na stránke, o ktorej git vie, že sa od posledného commitu nezmenila (B-18)."""
+    GOOD = TOPIC_HEAD + "# A\n"
+    BAD = GOOD + "[zlý](nie.md)\n"
+
+    def git(self, *args):
+        res = sh(["git"] + list(args), self.root)
+        self.assertEqual(res.returncode, 0, res.stdout)
+
+    def commit(self):
+        self.build()
+        self.git("add", "-A")
+        self.git("commit", "-q", "--no-verify", "-m", "update: základ")
+
+    def shown(self):
+        """Stránky, ktorých zlý odkaz `check --changed` ukázal."""
+        lines = self.wiki("check", "--changed")[1].split("\n")
+        return sorted(line.split("] ")[1].split(":")[0] for line in lines if "`nie.md` nikam nevedie" in line)
+
+    def test_page_name_written_differently_on_disk_and_in_git(self):
+        nfc = "wiki/topics/účtovníctvo.md"
+        nfd = unicodedata.normalize("NFD", nfc)
+        folder = unicodedata.normalize("NFD", "wiki/topics/nová téma/\"a\".md")
+        for precompose in ("true", "false"):
+            self.git("config", "core.precomposeunicode", precompose)
+            self.put(nfd, self.GOOD)
+            self.put("wiki/topics/Sklad.md", self.GOOD)
+            self.commit()
+            self.put(nfd, self.BAD)
+            os.rename(self.path("wiki/topics/Sklad.md"), self.path("wiki/topics/sklad.md"))
+            self.put("wiki/topics/sklad.md", self.BAD)
+            self.put(folder, self.BAD)
+            self.assertEqual(self.shown(), sorted(["wiki/topics/sklad.md", nfd, folder]), precompose)
+            self.commit()
+            self.assertEqual(self.shown(), [], precompose)      # nezmenená stránka ostane skrytá
+            for rel in (nfd, "wiki/topics/sklad.md", folder):
+                os.remove(self.path(rel))
+            self.commit()
+
+    def test_page_git_does_not_compare_is_shown(self):
+        self.put("ine.md", self.GOOD)
+        os.symlink("../../ine.md", self.path("wiki/topics/odkaz.md"))
+        for name in ("rovnaka", "prehliadana", "vynechana"):
+            self.put("wiki/topics/%s.md" % name, self.BAD if name == "rovnaka" else self.GOOD)
+        self.commit()
+        self.assertEqual(self.shown(), [])
+        self.put("ine.md", self.BAD)
+        self.git("update-index", "--assume-unchanged", "wiki/topics/prehliadana.md")
+        self.put("wiki/topics/prehliadana.md", self.BAD)
+        self.git("update-index", "--skip-worktree", "wiki/topics/vynechana.md")
+        self.put("wiki/topics/vynechana.md", self.BAD)
+        self.put(".git/info/exclude", "/wiki/topics/ignorovana.md\n")
+        self.put("wiki/topics/ignorovana.md", self.BAD)
+        self.put("wiki/topics/vnorene/a.md", self.BAD)
+        self.git("init", "-q", "wiki/topics/vnorene")
+        self.assertEqual(self.shown(), ["wiki/topics/%s.md" % name for name in (
+            "ignorovana", "odkaz", "prehliadana", "vnorene/a", "vynechana")])
+
+    def test_rename_in_the_worktree_does_not_swallow_the_next_entry(self):
+        """` R RAZ.md -> nove.md` (po `git add -N`) sa čítalo ako dva záznamy a druhý začína na `R`."""
+        self.put("RAZ.md", "riadok\n" * 30)
+        self.put("wiki/topics/a.md", self.GOOD)
+        self.commit()
+        os.rename(self.path("RAZ.md"), self.path("nove.md"))
+        self.git("add", "-N", "nove.md")
+        self.put("wiki/topics/a.md", self.BAD)
+        self.assertEqual(self.shown(), ["wiki/topics/a.md"])
+
+    def test_twin_that_differs_only_in_case(self):
+        """Kde disk veľkosť písmen rozlišuje, je to nová stránka vedľa nezmenenej; inak tá istá, zmenená."""
+        self.put("wiki/topics/Dvojica.md", self.GOOD)
+        self.commit()
+        self.put("wiki/topics/dvojica.md", self.BAD)
+        self.assertEqual([rel.lower() for rel in self.shown()], ["wiki/topics/dvojica.md"])
+
+    def test_ignored_twin_is_not_the_unchanged_page(self):
+        """`git status` o ignorovanej stránke mlčí; nezmenená je len tá druhá, ktorá sa líši veľkosťou písmen."""
+        self.put("wiki/topics/Dvojica.md", self.GOOD)
+        self.commit()
+        self.put(".git/info/exclude", "/wiki/topics/dvojica.md\n")
+        self.put("wiki/topics/dvojica.md", self.BAD)
+        self.assertEqual([rel.lower() for rel in self.shown()], ["wiki/topics/dvojica.md"])
+
+    def test_other_spelling_counts_only_for_the_same_file(self):
+        self.put("wiki/topics/dvojica.md", self.BAD)
+        self.commit()
+        real = check.git
+
+        def other_case(*args, **kw):
+            res = real(*args, **kw)
+            res.stdout = res.stdout.replace("dvojica", "Dvojica")
+            return res
+
+        def without_status(run):
+            """Ignorovanú stránku `git status` nevypíše."""
+            def fake(args, *rest, **kw):
+                res = run(args, *rest, **kw)
+                res.stdout = "" if args[0] == "status" else res.stdout
+                return res
+            return fake
+        with mock.patch.object(check, "git", other_case):
+            with mock.patch.object(os.path, "samestat", return_value=False):        # disk rozlišuje veľkosť písmen
+                self.assertEqual(self.shown(), ["wiki/topics/dvojica.md"])
+            with mock.patch.object(os, "lstat", side_effect=lambda path, real=os.lstat: real(
+                    str(path).replace("Dvojica", "dvojica"))):                      # nerozlišuje
+                self.assertEqual(self.shown(), [])
+            os.rename(self.path("wiki/topics/dvojica.md"), self.path("ciel.md"))    # symlink na tú nezmenenú
+            os.symlink("../../ciel.md", self.path("wiki/topics/dvojica.md"))
+            with mock.patch.object(os, "lstat", side_effect=lambda path, real=os.lstat: real(
+                    str(path).replace("wiki/topics/Dvojica", "ciel"))), \
+                    mock.patch.object(check, "git", without_status(other_case)):
+                self.assertEqual(self.shown(), ["wiki/topics/dvojica.md"])
+
+    def test_failed_git_shows_everything(self):
+        self.put("wiki/topics/a.md", self.BAD)
+        self.commit()
+        real = check.git
+        for command in ("ls-files", "status", "rev-parse"):
+            def fail(args, cwd, check=True, command=command):
+                return real(["rev-parse", "--verify", "-q", "nie/je"] if args[0] == command else args, cwd, check)
+            with mock.patch.object(check, "git", fail):
+                self.assertEqual(self.shown(), ["wiki/topics/a.md"], command)
+                self.assertIn("pozor: git status zlyhal, kontrolujem všetko", self.wiki("check", "--changed")[1])
+
+
+class ControlCharactersTest(Base):
+    """Riadiaci znak z wiki nesmie ovládať terminál ani zlomiť nález na dva riadky (B-19)."""
+
+    def assertPrintable(self, out):
+        self.assertTrue(out.replace("\n", "").isprintable(), ascii(out))
+
+    def test_finding_is_one_printable_line(self):
+        self.put("wiki/wiki.yaml", read(self.path("wiki/wiki.yaml")).replace("repo: null", 'repo: "wiki/\\e[31m"'))
+        self.put("wiki/topics/a\x1b[31m\nb.md", TOPIC_HEAD + "# A\n[x](nie%0Aje.md)\n")
+        self.build()
+        code, out = self.wiki("check")
+        self.assertPrintable(out)
+        self.assertIn("CHYBA [config] wiki/wiki.yaml: `repo: wiki/\\x1b[31m` je priečinok", out)
+        self.assertIn("CHYBA [broken-link] wiki/topics/a\\x1b[31m\\nb.md:9: odkaz `nie\\nje.md` nikam nevedie", out)
+
+    def test_quiet_summary_is_one_printable_line(self):
+        self.put("raw/a\x1b[31mb.txt", "x\n")
+        self.build()
+        for args in (["add", "-A"], ["commit", "-q", "--no-verify", "-m", "x"]):
+            self.assertEqual(sh(["git"] + args, self.root).returncode, 0)
+        self.put("raw/a\x1b[31mb.txt", "y\n")
+        sh(["git", "add", "-A"], self.root)
+        code, out = self.wiki("check", "--staged", "--quiet")
+        self.assertPrintable(out)
+        self.assertIn("(raw/a\\x1b[31mb.txt)", out)
+
+    def test_baseline_hides_a_finding_with_a_line_break(self):
+        """Kľúč nálezu je jeden riadok súboru: odkaz s `%0A` či `%0D` sa zapísal na dva a neskryl sa nikdy (B-21)."""
+        self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n[x](nie%0Aje.md) [y](nie%0Dje.md) [z](nie%0D%0Aje.md)\n")
+        self.build()
+        self.assertEqual(self.wiki("check")[1].count("[broken-link]"), 3)
+        self.wiki("check", "--update-baseline")
+        lines = [line for line in read(self.path(check.BASELINE)).split("\n") if line and line[0] != "#"]
+        self.assertEqual([line.split("|")[0] for line in lines], ["broken-link"] * 3, lines)
+        code, out = self.wiki("check")
+        self.assertEqual((code, out.count("[broken-link]")), (0, 0), out)
+
+    def test_baseline_does_not_mix_a_line_break_with_a_backslash(self):
+        for known, new in (("nie%0Aje.md", "nie%5Cnje.md"), ("nie%5Cnje.md", "nie%0Aje.md"),
+                           ("a%0Ab%5Cnc.md", "a%0Ab%0Ac.md")):
+            self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n[x](%s)\n" % known)
+            self.build()
+            self.wiki("check", "--update-baseline")
+            self.assertEqual(self.wiki("check")[0], 0, known)
+            self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n[x](%s)\n" % new)
+            self.assertEqual(self.wiki("check")[0], 1, (known, new))
+
+    def test_keys_of_different_findings_differ(self):
+        found = [Finding("error", "email", path, "", detail=detail) for path, detail in (
+            ("raw/a\nb.txt", "x"), ("raw/a\\nb.txt", "x"), ("|raw/a\nb.txt", "x"), ("|raw/a\\nb.txt", "x"),
+            ("raw/a\rb.txt", "x"), ("raw/a", "\0"), ("raw/a", "%00"), ("raw/a", "\\x00"))]
+        keys = [f.key for f in found]
+        self.assertEqual(len(set(keys)), len(keys), keys)
+        self.assertTrue(all(key.split("|")[0] == "email" and not re.search("[\0\r\n]", key) for key in keys), keys)
+        self.assertEqual(keys[1], "email|raw/a\\nb.txt|x")       # bežný kľúč ostáva ako v starších baseline
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

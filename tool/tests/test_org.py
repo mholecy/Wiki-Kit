@@ -10,10 +10,10 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from support import (EMAIL, ORG_PEOPLE, ORG_SYSTEMS, TASK, TOOL, OrgBase, json_str, lock, new_project, sh,  # noqa: E402
-                     snapshot, yaml)
+from support import (EMAIL, ORG_PEOPLE, ORG_SYSTEMS, TASK, TOOL, Base, OrgBase, json_str, lock,  # noqa: E402
+                     new_project, sh, snapshot, yaml)
 
-from wikitool import cli, config  # noqa: E402
+from wikitool import cli, config, org  # noqa: E402
 from wikitool.util import read, write  # noqa: E402
 
 
@@ -52,6 +52,15 @@ class InitOrgTest(OrgBase):
         empty = os.path.join(self.tmp, "prazdny")
         os.makedirs(empty)
         self.assertEqual(self.wiki("init-org", empty, "--email", EMAIL)[0], 0)
+
+    def test_init_and_init_org_refuse_the_same_email(self):
+        """E-mail ide do git config: oba príkazy ho odmietnu rovnakou vetou a nič nezaložia."""
+        target = os.path.join(self.tmp, "nove")
+        for command in (["init-org", target], ["init", target, "--name", "Nove"]):
+            code, out = self.wiki(*(command + ["--email", "bez zavinaca"]))
+            self.assertEqual(code, 2, out)
+            self.assertIn("--email `bez zavinaca` nie je e-mailová adresa; nič som nezapísal", out)
+            self.assertFalse(os.path.lexists(target), command)
 
     def test_init_org_runs_from_project_copy_of_tool(self):
         org = os.path.join(self.tmp, "org2")
@@ -785,6 +794,44 @@ class AgendaTest(OrgBase):
         self.assertIn("A2", out)
         self.assertIn("B1", out)
         self.assertIn("org.yaml", out)
+
+
+class PaddedOrgSlugTest(OrgBase):
+    """Audit 0.1.10, B2: slug s medzerou navyše v org vrstve."""
+
+    def test_padded_slug_twice_in_org_is_not_used(self):
+        self.make_org()
+        path = os.path.join(self.org, "records", "people.yaml")
+        write(path, read(path) + "\n- {slug: 'eva-mala ', kind: person, name: Iná}\n")
+        warned = [f.msg for f in self.org_findings() if "eva-mala" in f.msg]
+        self.assertTrue([m for m in warned if "ani jednu z týchto položiek nepoužívam" in m], warned)
+
+
+class OrgTwiceTest(OrgBase):
+    """Audit WS-R2, P4: dvakrát uvedený slug v org vrstve."""
+
+    def test_duplicate_slug_in_org_people_is_rejected(self):
+        self.make_org()
+        text = read(os.path.join(self.org, "records", "people.yaml"))
+        write(os.path.join(self.org, "records", "people.yaml"),
+              text + "\n- slug: eva-mala\n  kind: person\n  name: Eva Malá\n")
+        loaded = org.Org(self.org)
+        self.assertIn("eva-mala", loaded.rejected["people"])
+        self.assertNotIn("jana-novakova", loaded.rejected["people"])
+
+
+class InitOrgEmailTest(Base):
+    """Audit WS-R2: `init-org` overí e-mail ako `init`."""
+
+    def test_invalid_email_is_refused_before_writing(self):
+        target = os.path.join(self.tmp, "org")
+        for bad in ("nie-je-email", "a@b.sk\nx: 1", "a b@c.sk"):
+            code, out = self.wiki("init-org", target, "--email", bad)
+            self.assertEqual(code, 2, out)
+            self.assertIn("--email", out)
+            self.assertNotIn("Traceback", out)
+            self.assertFalse(os.path.exists(target), bad)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

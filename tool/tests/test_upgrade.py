@@ -10,10 +10,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from support import (EMAIL, KIT, SKILLS, TMP_IGNORE, TOOL, Base, forbidden_words, kit_copy, lock, old_kit,  # noqa: E402
-                     printed_command, run_tool, sh, yaml)
+                     printed_command, run_tool, sh, snapshot, yaml)
 
 from wikitool import cli, config, scaffold  # noqa: E402
-from wikitool.util import read, write  # noqa: E402
+from wikitool.util import WikiError, read, write  # noqa: E402
 
 
 class SkillsTest(Base):
@@ -714,6 +714,53 @@ class CopyFailure018Test(Base):
         self.assertEqual(len([line for line in res.stdout.split("\n") if line.strip()]), 1, res.stdout)
         self.assertIn("LICENSE", res.stdout)
         self.assertEqual(read(self.path("tools/wiki/VERSION")), version)
+
+
+class UpgradeLinkTest(Base):
+    """Audit 0.1.10, C10: `upgrade` a inštalácia skillov."""
+
+    def move_out(self, rel):
+        """Priečinok projektu presunie mimo neho a nechá naň odkaz; vráti jeho nové miesto."""
+        out = os.path.join(self.tmp, "mimo-" + os.path.basename(rel))
+        os.rename(self.path(rel), out)
+        os.symlink(out, self.path(rel))
+        return out
+
+    def test_upgrade_refuses_linked_folders(self):
+        for rel in ("tools", "wiki/templates", "wiki"):
+            out = self.move_out(rel)
+            before = snapshot(out)
+            for finish in (False, True):
+                with self.assertRaises(WikiError) as ctx:
+                    scaffold.upgrade(config.load(self.root), kit=KIT, finish=finish)
+                self.assertIn("`%s`" % rel, str(ctx.exception))
+                self.assertEqual(snapshot(out), before)
+            os.remove(self.path(rel))
+            os.rename(out, self.path(rel))
+
+    def test_linked_skill_is_skipped_and_the_rest_installed(self):
+        out = self.move_out(".claude/skills/wiki-check")
+        write(os.path.join(out, "SKILL.md"), "cudzí\n")
+        before = snapshot(out)
+        other = self.path(".claude/skills/wiki-audit/SKILL.md")
+        os.remove(other)
+        notes = scaffold.install_skills(KIT, self.root)
+        self.assertEqual(snapshot(out), before)
+        self.assertTrue(os.path.isfile(other))
+        self.assertTrue(any("`.claude/skills/wiki-check`" in n for n in notes), notes)
+        installed = [n for n in notes if n.startswith("skilly v .claude/skills/")][0]
+        self.assertNotIn("wiki-check", installed)
+
+    def test_linked_gitignore_is_left_alone(self):
+        out = os.path.join(self.tmp, "gitignore")
+        write(out, "*.log\n")
+        os.remove(self.path(".gitignore"))
+        os.symlink(out, self.path(".gitignore"))
+        notes = scaffold._finish(config.load(self.root), KIT)
+        self.assertTrue(os.path.islink(self.path(".gitignore")))
+        self.assertEqual(read(out), "*.log\n")
+        self.assertTrue(any(".gitignore" in n and "odkaz" in n for n in notes), notes)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

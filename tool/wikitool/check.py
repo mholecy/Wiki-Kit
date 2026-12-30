@@ -8,15 +8,16 @@ import subprocess
 from urllib.parse import unquote
 
 from . import build, invariants, query, scaffold, schema
-from .pages import (FREE_HEADINGS, GENERATED, HISTORY_HEADINGS, SKIP_DIRS, SUMMARY_ALIASES, SUMMARY_HEADING,
+from .config import RepoPlace, fold_path, path_inside, paths_overlap
+from .pages import (FREE_HEADINGS, GENERATED, HISTORY_HEADINGS, SKIP_DIRS, SUMMARY_ALIASES, SUMMARY_HEADING, Page,
                     decision_id, load_pages, nfc)
 from .records import Records, cut_message, to_date
 from .sensitive import _PHONE_LABEL, allowed_phone, decode, emails, phones, prepare, scannable  # noqa: F401 (_PHONE_LABEL: testy)
-from .util import Finding, WikiError, git, line_of, plural, read, unreadable_reason, version_key, words
+from .util import Finding, WikiError, decode_text, git, line_of, plural, read, unreadable_reason, version_key, words
 
 BASELINE = "wiki/checks/baseline.txt"
 # Nálezy, ktoré baseline nikdy neskrýva: opraví ich `wiki build` alebo hovoria, že kontrola niečo neoverila.
-NEVER_KNOWN = ("generated-stale", "not-canonical", "staged", "unreadable", "unscanned")
+NEVER_KNOWN = ("generated-stale", "not-canonical", "raw-dirs", "staged", "unreadable", "unscanned")
 WIKI_DIRS = tuple(schema.DIR_TYPES) + SKIP_DIRS + ("records", "checks")
 LOOSE_PAGES = GENERATED + ("wiki/SCHEMA.md",)
 INVARIANTS = invariants.INVARIANTS
@@ -66,6 +67,8 @@ class Checker(object):
         self._local = False
         self._fix = "spusti `wiki build`"       # rada pri súbore, ktorý opraví build
         self._unscanned = {}      # cesta -> prípona súboru, v ktorom sa e-maily a telefóny hľadať nedajú
+        self._walked = set()      # súbory, na ktoré sken disku naozaj narazil (`sensitive_staged`)
+        self._repo_place = None   # `_place`
         self._targets = {}        # cesta odkazu -> `_resolved`
         self._real_root = os.path.realpath(cfg.root)
         self._by_real = dict((os.path.realpath(p.path), p) for p in self.pages)   # kotvy iných stránok
@@ -156,6 +159,8 @@ class Checker(object):
     def config(self):
         for problem in self.cfg.problems():
             self.err("config", "wiki/wiki.yaml", problem)
+        for problem in self.cfg.raw_dirs_problems:
+            self.err("raw-dirs", "wiki/wiki.yaml", problem)
 
     def unknown_dirs(self):
         """Stránky mimo priečinkov wiki: nemajú typ, tvar sa im nekontroluje a `catalog.md` ich neuvedie."""
@@ -195,11 +200,11 @@ class Checker(object):
                     self.err("register", reg.relpath, msg)
             for ident, msg in reg.problems:
                 self.err("register", reg.relpath, "%s: %s" % (ident, msg))
-        lost = build.lost_archives(self.cfg, recs)
-        for rel in lost:
-            self.warn("register", rel, build.lost_archive(rel), detail="archive-missing")
+        lost = dict(build.lost_archives(self.cfg, recs))
+        for rel, problem in sorted(lost.items()):
+            self.warn("register", rel, problem, detail="archive-missing")
         for reg in recs.live.values():
-            problem = build.missing_register(reg)
+            problem = build.missing_register(self.cfg, reg)
             if problem:
                 self.err("not-canonical", reg.relpath, problem, detail="not-canonical")
         if recs.fatal():
@@ -363,33 +368,40 @@ class Checker(object):
             line = line_of(page.text, pos)
             if path is None:            # URL so schémou (`https:`, `mailto:`)
                 continue
+            # Do hlášok `%00`; kľúč nálezu a porovnanie berú naozajstný nulový znak: `#k%2500m` je iný odkaz.
+            raw, target, anchor = target, target.replace("\0", "%00"), anchor or ""
+            shown = anchor.replace("\0", "%00")
             if not path:
                 if anchor and anchor not in page.anchors:
                     self.err("broken-anchor", page.relpath, "kotva `#%s` na stránke nie je%s" % (
-                        anchor, page.closest_anchor(anchor)), line,
+                        shown, page.closest_anchor(anchor)), line,
                              detail=anchor)
+                continue
+            if "\0" in path:            # taký súbor nejestvuje a Python 3.12 by na ceste spadol
+                self.err("broken-link", page.relpath, "odkaz `%s` nikam nevedie" % target, line, detail=raw)
                 continue
             full, exists = self._resolved(os.path.join(base, path))
             if not (full + os.sep).startswith(root + os.sep):
-                self.err("broken-link", page.relpath, "odkaz `%s` vedie mimo projektu" % target, line, detail=target)
+                self.err("broken-link", page.relpath, "odkaz `%s` vedie mimo projektu" % target, line, detail=raw)
                 continue
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             if rel.startswith("outbox/"):
                 self.warn("outbox-link", page.relpath, "wiki nemá odkazovať na `outbox/` (%s)" % target, line,
-                          detail=target)
-            if self.cfg.repo and rel.startswith(self.cfg.repo + "/"):     # config.clean_repo: bez lomky na konci
+                          detail=raw)
+            # config.clean_repo: bez lomky na konci; `.` je projekt sám, tam odkaz smie viesť
+            if any(rel.startswith(repo + "/") for repo in [self.cfg.repo] + self.cfg.repos if repo not in (None, ".")):
                 self.warn("repo-link", page.relpath, "na repo odkazuj cestou v spätných apostrofoch, nie odkazom (%s)"
-                          % target, line, detail=target)
+                          % target, line, detail=raw)
                 continue
             if not exists:
-                self.err("broken-link", page.relpath, "odkaz `%s` nikam nevedie" % target, line, detail=target)
+                self.err("broken-link", page.relpath, "odkaz `%s` nikam nevedie" % target, line, detail=raw)
                 continue
             if anchor and full.endswith(".md") and os.path.isfile(full):
                 other = self._by_real.get(full)
                 if other is not None and anchor not in other.anchors:
                     self.err("broken-anchor", page.relpath, "kotva `#%s` v `%s` nie je%s" % (
-                        anchor, path, other.closest_anchor(anchor)), line,
-                             detail=target)
+                        shown, path, other.closest_anchor(anchor)), line,
+                             detail=raw)
 
     def page_decision(self, page, meta):
         if meta.get("status") == "superseded":
@@ -423,11 +435,13 @@ class Checker(object):
         for slug in meta.get("actors", []):
             if slug not in people:
                 self.unknown_person(page.relpath, "`actors: %s`" % slug, slug, slug)
+        folders = ["`%s/`" % folder for folder in ["raw"] + self.cfg.raw_dirs]
+        where = " alebo ".join([", ".join(folders[:-1]), folders[-1]] if len(folders) > 1 else folders)
         for value in meta.get("raw", []):
-            if not (value.startswith("raw/") and self._plain(value)
+            if not ((value.startswith("raw/") or self.cfg.in_raw_dirs(value)) and self._plain(value)
                     and os.path.exists(os.path.join(self.cfg.root, value))):
-                self.err("broken-ref", page.relpath, "`raw: %s` neexistuje (cesta od koreňa projektu, v `raw/`)" % value,
-                         detail="raw %s" % value)
+                self.err("broken-ref", page.relpath, "`raw: %s` neexistuje (cesta od koreňa projektu, v %s)"
+                         % (value, where), detail="raw %s" % value)
 
     def page_work(self, page, meta):
         for ref in meta.get("tasks", []):
@@ -463,11 +477,22 @@ class Checker(object):
                       detail=match.group(1))
         # To isté, čo číta `wiki drift`: surová hodnota, aj keď ju hlavička brala ako prázdnu (`code: {}`).
         if page.meta.get("code") is not None:
-            problem = query._code_spec(page.meta["code"])
-            if isinstance(problem, str):
-                self.warn("topic-code", page.relpath, "%s; `wiki drift` túto tému neoverí" % problem,
-                          detail="topic-code")
+            problem = self._code_problem(page.meta["code"])
+            if problem:
+                self.warn("topic-code", page.relpath, problem, detail="topic-code")
         self.shape(page)
+
+    def _code_problem(self, spec):
+        """Čo z `code` témy `wiki drift` neoverí a prečo (jedna veta), alebo None."""
+        items = query._code_spec(spec)
+        targets, problem = ([], items) if isinstance(items, str) else query.code_targets(self.cfg, items)
+        if problem:
+            return "%s; `wiki drift` túto tému neoverí" % problem
+        # projekt bez `repo` aj `repos` kód nesleduje: téma bez `code.repo` v ňom nie je chyba
+        why = [t.why for t in targets if t.why and (t.repo is not None or self.cfg.repos)]
+        if why:
+            return "%s; `wiki drift` %s neoverí" % ("; ".join(why), "túto položku" if len(why) == 1 else "tieto položky")
+        return None
 
     def shape(self, page):
         limits = self.cfg.limits
@@ -518,13 +543,13 @@ class Checker(object):
                 self._note_attachments(rel, self.sensitive_file(os.path.join(self.cfg.root, rel), rel))
 
     def _sensitive_scope(self):
-        """Cesty od koreňa súborov na disku, v ktorých sa hľadajú e-maily a telefóny, zoradené. Súbor, v ktorom sa
-        hľadať nedá, si poznačí do `_unscanned`."""
+        """Cesty od koreňa súborov na disku, v ktorých sa hľadajú e-maily a telefóny, zoradené. Každý súbor si poznačí
+        do `_walked`, a ten, v ktorom sa hľadať nedá, aj do `_unscanned`."""
         def unreadable(exc):
             rel = os.path.relpath(getattr(exc, "filename", None) or self.cfg.wiki, self.cfg.root).replace(os.sep, "/")
             self._unreadable("error", rel, "priečinok sa nedá prečítať (%s); citlivé údaje v jeho súboroch som "
                              "nekontroloval" % (exc.strerror or exc))
-        for top in ("wiki", "raw") if self.cfg.scan_raw else ("wiki",):
+        for top in ["wiki", "raw"] + self.cfg.raw_dirs if self.cfg.scan_raw else ["wiki"]:
             for folder, dirs, files in os.walk(os.path.join(self.cfg.root, top), onerror=unreadable):
                 dirs.sort()
                 base = os.path.relpath(folder, self.cfg.root).replace(os.sep, "/")
@@ -533,14 +558,20 @@ class Checker(object):
                         self._note_unscanned("%s/%s" % (base, name), "symlink na priečinok")
                 for name in sorted(files):
                     rel = "%s/%s" % (base, name)
+                    self._walked.add(rel)
                     if scannable(name):
                         yield rel
                     else:
                         self._note_unscanned(rel)
 
-    def _in_sensitive_scope(self, rel):
-        """Kontrolujú sa e-maily a telefóny v `rel` (wiki/ a raw/, nie outbox/ ani zvyšok projektu)?"""
-        return rel != BASELINE and (rel.startswith("wiki/") or self.cfg.scan_raw and rel.startswith("raw/"))
+    def _in_sensitive_scope(self, rel, link=False):
+        """Kontrolujú sa e-maily a telefóny v `rel` (wiki/ a originály zdrojov, nie outbox/ ani zvyšok projektu)?
+        Cesta je z gitu, preto platí aj `Wiki/…`: na disku, ktorý písmená nerozlišuje, je to ten istý priečinok, a inde
+        je falošný nález menšie zlo než únik. Symlink (`link`) môže byť aj celý priečinok: `raw/` v cloude."""
+        if link:
+            folders = ["wiki"] + (["raw"] + self.cfg.raw_dirs if self.cfg.scan_raw else [])
+            return any(paths_overlap(rel, folder) for folder in folders)
+        return path_inside(rel, "wiki") or self.cfg.scan_raw and self.cfg.is_original(rel)
 
     def _note_unscanned(self, rel, kind=None):
         if not any(part.startswith(".") for part in rel.split("/")):      # .gitkeep, .DS_Store
@@ -619,7 +650,7 @@ class Checker(object):
                     once(code, path, msg, None, detail)
         allowed = self.cfg.allowed_domains
         allow = self._allowed_values()
-        fix = ("vynechaj ho a miesto v snímke označ" if rel.startswith("raw/") else "odstráň ho")
+        fix = ("vynechaj ho a miesto v snímke označ" if self.cfg.is_original(rel) else "odstráň ho")
         fix += ", alebo ho povoľ vo `wiki.yaml: allow_sensitive`"
         text = prepare(text)
         for start, value, domain in emails(text):
@@ -633,12 +664,22 @@ class Checker(object):
                        line_of(text, start), _digest(value))
 
     # -- obsah pripravený na commit (`--staged`) ---------------------------
+    def _place(self):
+        """`RepoPlace` projektu; zisťuje sa raz, a len keď sa niečo pýta na obsah gitu."""
+        if self._repo_place is None:
+            self._repo_place = RepoPlace(self.cfg.root)
+        return self._repo_place
+
     def _staged_entries(self):
         """Súbory pripravené na commit: ([(stav, režim, id objektu, cesta)], None), alebo (None, prečo).
-        `--no-renames`: premenovanie je vždy D + A, každý záznam má jednu cestu. `--relative`: cesty od koreňa
-        projektu, aj keď je projekt priečinok väčšieho repa. Zmena samotných práv má stav `m`."""
-        res = git(["diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", "--relative"],
-                  self.cfg.root, check=False)
+        `--no-renames`: premenovanie je vždy D + A, každý záznam má jednu cestu. Cesty sú od koreňa projektu, aj keď
+        je projekt priečinok väčšieho repa; ten môže byť v indexe zapísaný inak než na disku, preto ho z ciest
+        neodreže git (`--relative` porovnáva presne). Zmena samotných práv má stav `m`."""
+        place = self._place()
+        if place.problem:
+            return None, place.problem
+        res = git(["diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", "--relative"], place.top,
+                  check=False)
         if res.returncode != 0:
             return None, " ".join(res.stderr.split()) or "git diff --cached zlyhal"
         parts = res.stdout.split("\0")
@@ -648,14 +689,17 @@ class Checker(object):
             if len(meta) < 5 or not meta[4]:
                 return None, "nečakaný výstup git diff --cached"
             status = "m" if meta[4][0] == "M" and meta[2] == meta[3] else meta[4][0]
-            out.append((status, meta[1], meta[3], parts[i + 1]))
+            path = place.own(parts[i + 1])
+            if path is not None:
+                out.append((status, meta[1], meta[3], path))
         return out, None
 
     def _blobs(self, shas):
-        """Obsah objektov podľa id jedným `git cat-file --batch` (bajty), alebo None pri chybe."""
-        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        """Obsah objektov podľa id jedným `git cat-file --batch` (bajty), alebo None pri chybe. Skutočný obsah, nie
+        ten z `git replace`: commit nesie pôvodný objekt."""
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1")
         try:
-            res = subprocess.run(["git", "cat-file", "--batch"], cwd=self.cfg.root, env=env,
+            res = subprocess.run(["git", "cat-file", "--batch"], cwd=self._place().top, env=env,
                                  input="".join(sha + "\n" for sha in shas).encode("ascii"),
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except OSError:
@@ -675,41 +719,102 @@ class Checker(object):
             pos = end + 1 + size + 1
         return out
 
+    def _walked_paths(self, paths):
+        """{cesta z indexu: cesta, ktorou na ten istý súbor narazil sken disku} pre súbory, ktoré git zapisuje inak než
+        disk (veľkosť písmen, NFD). Chýba tu každá cesta, pri ktorej to nie je isté: jej nálezy ostanú pod cestou
+        z indexu, lebo dvojité hlásenie je menšie zlo než únik skrytý baseline iného súboru."""
+        other = [path for path in paths if path not in self._walked]
+        if not other:
+            return {}
+        place = self._place()
+        res = git(["ls-files", "-z"], place.top, check=False)
+        if res.returncode != 0:
+            return {}
+        walked, tracked = {}, {}
+        for path in self._walked:
+            walked.setdefault(fold_path(path), []).append(path)
+        for path in res.stdout.split("\0"):
+            path = place.own(path)
+            if path is not None:
+                tracked.setdefault(fold_path(path), []).append(path)
+        out, listed = {}, {}
+        for path in other:
+            fold = fold_path(path)
+            if tracked.get(fold) == [path]:         # dva záznamy v indexe sú dva súbory, aj keď ich disk nerozlíši
+                out.update((path, known) for known in walked.get(fold, ()) if self._same_entry(path, known, listed))
+        return out
+
+    def _same_entry(self, one, two, listed):
+        """Vedú obe cesty, rovnaké podľa `fold_path`, k jednému záznamu na disku, ktorý ich nerozlišuje? Pevný odkaz
+        a symlink majú vlastný záznam, preto samotné `samefile` nestačí. `listed`: už prečítané priečinky."""
+        folder = self.cfg.root
+        try:
+            for name, other in zip(one.split("/"), two.split("/")):
+                if name != other:
+                    if folder not in listed:
+                        listed[folder] = set(os.listdir(folder))
+                    if {name, other} <= listed[folder]:
+                        return False
+                folder = os.path.join(folder, other)
+            return os.path.samefile(os.path.join(self.cfg.root, one), folder)
+        except OSError:
+            return False
+
+    def _git_add(self, path):
+        """Príkaz, ktorý po skopírovaní naozaj obnoví záznam `path` v indexe. Priečinok z `raw_dirs` sa smie začínať
+        pomlčkou a cestu v NFD by git na macOS sám zapísal v NFC, teda ako ďalší súbor."""
+        return "git %sadd %s%s" % ("-c core.precomposeunicode=false " if path != nfc(path) else "",
+                                   "-- " if path.startswith("-") else "", shlex.quote(path))
+
     def sensitive_staged(self, entries):
         """Pre-commit číta súbory z disku, commit ale berie obsah z indexu. Súbor v rozsahu skenu, ktorého
-        verzia pripravená na commit sa líši od disku, sa prehľadá z indexu s rovnakými pravidlami a kľúčmi.
+        verzia pripravená na commit sa líši od disku, sa prehľadá z indexu s rovnakými pravidlami a kľúčmi. Symlink
+        nesie v commite text svojho cieľa (aj `…/GoogleDrive-meno@firma.sk/…`); ten sken disku nevidí.
         Vráti False, keď git obsah nevydal (volajúci to ohlási ako chybu), inak True."""
-        files = [(sha, path) for status, mode, sha, path in entries
-                 if status != "D" and mode in ("100644", "100755") and sha.strip("0")
-                 and self._in_sensitive_scope(path)]
-        for _sha, path in files:
-            if not scannable(path):
-                self._note_unscanned(path)
-        wanted = [(sha, path) for sha, path in files if scannable(path)]
+        files = [(sha, path, mode == "120000") for status, mode, sha, path in entries
+                 if status != "D" and mode in ("100644", "100755", "120000") and sha.strip("0")
+                 and self._in_sensitive_scope(path, mode == "120000")]
+        walked = self._walked_paths([path for _sha, path, _link in files])
+        wanted = []
+        for sha, staged, link in files:
+            rel = walked.get(staged, staged)
+            if rel == BASELINE and not link:
+                continue
+            if link or scannable(rel):
+                wanted.append((sha, staged, rel, link))
+            else:
+                self._note_unscanned(rel)
         if not wanted:
             return True
-        blobs = self._blobs(sorted(set(sha for sha, _path in wanted)))
+        blobs = self._blobs(sorted(set(item[0] for item in wanted)))
         if blobs is None:
             return False
         seen = set(f.key for f in self.out)
-        for sha, rel in wanted:
-            try:
-                with open(os.path.join(self.cfg.root, rel), "rb") as handle:
-                    if handle.read() == blobs[sha]:
-                        continue            # rovnaký obsah už prehľadal sken disku
-            except OSError:
-                pass
-            note = ("; nález je vo verzii pripravenej na commit, nie v súbore na disku: po oprave spusti "
-                    "`git add %s`" % shlex.quote(rel))
+        for sha, staged, rel, link in wanted:
+            same = False
+            if not link:            # za symlinkom môže byť veľké video alebo súbor, ktorý by sa musel stiahnuť
+                try:
+                    with open(os.path.join(self.cfg.root, rel), "rb") as handle:
+                        same = handle.read() == blobs[sha]
+                except OSError:
+                    pass
+            # Rovnaký obsah už prehľadal sken disku, ale len vtedy, keď na ten súbor naozaj narazil: do priečinka,
+            # ktorý je symlink, nevojde a obsah za ním sa číta tiež rovnaký.
+            if same and rel in self._walked:
+                continue
+            # Príkaz menuje cestu z indexu, nález cestu z disku: tú má aj baseline.
+            note = ("; nález je v cieli symlinku pripraveného na commit" if link else "" if same else
+                    "; nález je vo verzii pripravenej na commit, nie v súbore na disku: po oprave spusti `%s`"
+                    % self._git_add(staged))
 
             def report(code, path, msg, line, detail, note=note):
                 finding = Finding("error", code, path, msg + note, line, detail)
                 if finding.key not in seen:
                     seen.add(finding.key)
                     self._add(finding)
-            text, _problem, mapped, hidden = decode(blobs[sha], rel)
+            text, _problem, mapped, hidden = decode(blobs[sha], "" if link else rel)      # cieľ je cesta, nie dokument
             self._note_attachments(rel, hidden)
-            self.sensitive_text(text, rel, report, mapped)
+            self.sensitive_text(text, rel, report, mapped and not link)
         return True
 
     # -- generované súbory, invarianty, rozpočty --------------------------
@@ -881,19 +986,59 @@ class Checker(object):
 
     def staged(self, entries):
         # Počítajú sa len upravené existujúce stránky: nové stránky a registre k ingestu patria.
-        files = [path for status, _mode, _sha, path in entries if status == "M" and path.startswith("wiki/")
-                 and path.endswith(".md") and path not in GENERATED and not path.startswith("wiki/archive/")]
+        files = [path for status, _mode, _sha, path in entries if status == "M" and path_inside(path, "wiki")
+                 and path.endswith(".md") and fold_path(path) not in GENERATED
+                 and not path_inside(path, "wiki/archive")]
         limit = self.cfg.limits["max_files_per_commit"]
         if len(files) > limit:
             self.warn("many-files", "wiki", "commit mení %s wiki (hranica %d): fakt má byť "
                       "zapísaný raz, na jednej stránke" % (plural(len(files), "existujúcu stránku",
                                                                  "existujúce stránky", "existujúcich stránok"), limit), detail="many-files")
+        links = None
         for status, _mode, _sha, path in entries:
-            if (status in "MDT" and path.startswith(("raw/", "wiki/sources/"))
-                    and not os.path.basename(path).startswith(".")):        # raw/.gitkeep
+            if status not in "MDT" or os.path.basename(path).startswith("."):       # raw/.gitkeep
+                continue
+            if self.cfg.in_raw_dirs(path):      # aj živé dokumenty: nemenné je len to, na čo ukazuje stránka zdroja
+                links = self._committed_raw() if links is None else links
+                pages = sorted(set("`%s`" % page for page, value in links
+                                   if fold_path(value) == fold_path(path) or path_inside(path, value)))
+                if pages:
+                    self.warn("immutable", path, "commit %s originál, na ktorý ukazuje %s; uložený zdroj sa po "
+                              "zapísaní nemení (výnimka: vynechanie citlivého údaja), opravu zapíš do témy alebo ako "
+                              "nový zdroj" % ("maže" if status == "D" else "mení", ", ".join(pages)),
+                              detail="immutable")
+            elif path_inside(path, "raw") or path_inside(path, "wiki/sources"):
                 self.warn("immutable", path, "commit %s uložený zdroj; `raw/` a `sources/` sa po zapísaní nemenia "
                           "(výnimka: vynechanie citlivého údaja), opravu zapíš do témy alebo ako nový zdroj"
                           % ("maže" if status == "D" else "mení"), detail="immutable")
+
+    def _committed_raw(self):
+        """[(stránka zdroja, cesta)] polí `raw:` do `raw_dirs` v poslednom commite. Nie z disku ani z indexu: stránka
+        pridaná spolu s originálom ho ešte nechráni, premenovaná či zmazaná v tom istom commite áno."""
+        place = self._place()
+        res = git(["ls-tree", "-r", "-z", "HEAD"], place.top, check=False)
+        files = []
+        for line in res.stdout.split("\0"):
+            info, _tab, rel = line.partition("\t")
+            rel = place.own(rel)
+            if rel is not None and info.startswith(("100644 ", "100755 ")) and rel.endswith(".md") \
+                    and path_inside(rel, "wiki/sources"):       # nie symlink ani submodul
+                files.append((info.split(" ")[2], rel))
+        blobs = self._blobs(sorted(set(sha for sha, _rel in files))) if res.returncode == 0 else None
+        if blobs is None:
+            self.warn("staged", "wiki", "git nevie vydať stránky z `wiki/sources/` v poslednom commite; či commit mení "
+                      "originál, na ktorý ukazujú, som neoveril", detail="staged-sources")
+            return []
+        out = []
+        for sha, rel in files:
+            try:
+                raw = Page(self.cfg.root, rel, decode_text(blobs[sha])).meta.get("raw")
+            except ValueError:          # nie je UTF-8: takú stránku hlási `unreadable`
+                continue
+            if isinstance(raw, list) and all(isinstance(value, str) for value in raw):
+                values = [value.strip().rstrip("/") for value in raw]
+                out += [(rel, value) for value in values if self._plain(value) and self.cfg.in_raw_dirs(value)]
+        return out
 
 
 def org_summary(warnings):
@@ -926,6 +1071,13 @@ def immutable_summary(warnings):
     return ("pozor: commit mení alebo maže %s (%s), ktoré majú ostať nemenné; commit to neblokuje, podrobnosti vypíše "
             "`tools/wiki/wiki check --staged`" % (plural(len(paths), "uložený zdroj", "uložené zdroje",
                                                         "uložených zdrojov"), shown))
+
+
+def unverified_summary(warnings):
+    """Riadok pre `check --staged --quiet` (hook pre-commit), keď git nevydal stránky zdrojov z posledného commitu,
+    alebo None: bez neho by mlčanie o zmenených origináloch vyzeralo ako overené."""
+    found = [f.msg for f in warnings if f.code == "staged"]
+    return "pozor: %s; commit to neblokuje" % found[0] if found else None
 
 
 def load_baseline(cfg):
@@ -965,22 +1117,36 @@ def save_baseline(cfg, findings):
     return len(keys)
 
 
-def changed_files(cfg):
-    # -z: cesty sú doslovné (aj s diakritikou) a oddelené nulou; pri premenovaní nasleduje pôvodná cesta.
-    res = git(["status", "--porcelain", "--untracked-files=all", "-z", "--", "."], cfg.root, check=False)
+def unchanged_files(cfg):
+    """Funkcia (cesta od koreňa projektu) -> je súbor podľa gitu rovnaký ako v poslednom commite? None, keď git zlyhal.
+    `--changed` smie skryť len nález na takom súbore: stránku, o ktorej git nič nevie (ignorovaná, vo vnorenom repe),
+    radšej ukáže zbytočne."""
+    # -z: cesty sú doslovné (aj s diakritikou) a oddelené nulou
+    tracked = git(["ls-files", "-s", "-v", "-z"], cfg.root, check=False)
+    status = git(["status", "--porcelain", "--untracked-files=all", "-z", "--", "."], cfg.root, check=False)
     prefix = git(["rev-parse", "--show-prefix"], cfg.root, check=False)
-    if res.returncode != 0 or prefix.returncode != 0:
+    if tracked.returncode != 0 or status.returncode != 0 or prefix.returncode != 0:
         return None
-    out = set()
-    top = prefix.stdout[:-1] if prefix.stdout.endswith("\n") else prefix.stdout   # projekt v podpriečinku repa: `sub/`
-    entries = res.stdout.split("\0")
-    pos = 0
-    while pos < len(entries):
-        entry = entries[pos]
-        pos += 1
-        if len(entry) > 3:
-            if entry[3:].startswith(top):
-                out.add(entry[3 + len(top):])
-            if entry[0] in "RC":
-                pos += 1
-    return out
+    top = len(fold_path(prefix.stdout[:-1]))        # projekt v podpriečinku repa: `sub/`, na konci je nový riadok
+    # Pri premenovaní nasleduje pôvodná cesta ako samostatný záznam: bez stavu je z nej zvyšok, ktorý nič neskryje.
+    changed = set(fold_path(entry[3:])[top:] for entry in status.stdout.split("\0"))
+    # `H 100…`: obyčajný súbor, ktorý git naozaj porovnáva; nie symlink ani súbor s `--assume-unchanged`
+    known = {}
+    for line in tracked.stdout.split("\0"):
+        if line.startswith("H 100"):
+            path = line.partition("\t")[2]
+            known.setdefault(fold_path(path), []).append(path)
+
+    def same_file(one, two):
+        try:
+            return os.path.samestat(*(os.lstat(os.path.join(cfg.root, path)) for path in (one, two)))
+        except OSError:
+            return False
+
+    def unchanged(rel):
+        """Git môže cestu zapisovať inak než disk; inde sú to dva súbory a nezmenený je len jeden z nich."""
+        if fold_path(rel) in changed:
+            return False
+        paths = known.get(fold_path(rel), [])
+        return rel in paths or any(same_file(path, rel) for path in paths)
+    return unchanged

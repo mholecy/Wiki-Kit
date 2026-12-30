@@ -12,7 +12,7 @@ import tempfile
 import yaml
 
 from . import build, config, hooks
-from .util import Refused, WikiError, first_commit_hint, git, plural, read, version_key, write
+from .util import Refused, WikiError, check_email, first_commit_hint, git, plural, read, version_key, write
 
 TOOL_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 EMPTY_DIRS = ("raw", "outbox", "wiki/decisions", "wiki/topics", "wiki/sources", "wiki/work", "wiki/archive")
@@ -340,18 +340,6 @@ def _check_repo(repo):
     return config.clean_repo(repo)
 
 
-_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
-
-
-def _check_email(email, derived=False):
-    """E-mail ide do wiki.yaml, CLAUDE.md aj do git config: najprv musí vyzerať ako e-mail."""
-    if email and not _EMAIL.fullmatch(email):
-        if derived:
-            raise WikiError("git config user.email `%s` nie je e-mailová adresa; nastav platný e-mail alebo zadaj "
-                            "--email; nič som nezapísal" % email)
-        raise WikiError("--email `%s` nie je e-mailová adresa; nič som nezapísal" % email)
-
-
 def _git_email(target):
     """`git config user.email` platný pre priečinok (lokálny, globálny aj podmienený cestou), alebo None."""
     if not os.path.isdir(target):
@@ -375,7 +363,7 @@ def _email_notes(email, derived, claude="CLAUDE.md"):
 
 def _values(kit, target, name, repo, email):
     repo = _check_repo(repo)
-    _check_email(email)
+    check_email(email)
     domains = ["example.com"]
     if email and "@" in email and email.rsplit("@", 1)[1].lower() not in FREEMAIL.union(domains):
         # Doména autora je povolená, okrem verejnej pošty; adresu samu `check` pozná z `commit_email`.
@@ -473,7 +461,7 @@ def init(path, name, repo=None, email=None, commit=True, kit=None, adopt=False):
                         "nie z kópie nástroja v projekte")
     target = os.path.abspath(path)
     repo = _check_repo(repo)
-    _check_email(email)
+    check_email(email)
     if adopt:
         return adopt_wiki(kit, target, name, repo, email)
     if os.path.isfile(os.path.join(target, "wiki", "wiki.yaml")):
@@ -496,7 +484,7 @@ def init(path, name, repo=None, email=None, commit=True, kit=None, adopt=False):
     if not os.path.isdir(os.path.join(target, ".git")):
         git(["init", "-q"], target)
     derived = None if email else _git_email(target)      # e-mail platný pre nový repozitár
-    _check_email(derived, derived=True)
+    check_email(derived, derived=True)
     email = email or derived
     values = _values(kit, target, name, repo, email)
     written = _Written(kit, target)
@@ -695,9 +683,9 @@ def adopt_wiki(kit, target, name, repo=None, email=None):
     if not copy_tool and not _same_tool(kit, tool):
         raise WikiError(_FOREIGN_TOOL % target)
     repo = _check_repo(repo)
-    _check_email(email)
+    check_email(email)
     derived = None if email else _git_email(target)
-    _check_email(derived, derived=True)
+    check_email(derived, derived=True)
     values = _values(kit, target, name, repo, email or derived)
     files = [(rel.replace(os.sep, "/"), _render(read(path), values)) for path, rel in _template_files(kit)]
     files.append(("wiki/SCHEMA.md", read(os.path.join(kit, "SCHEMA.md"))))

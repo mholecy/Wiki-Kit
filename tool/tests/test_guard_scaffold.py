@@ -476,5 +476,15 @@ class SkillsSymlinkTest(Base):
         self.assertEqual(read(schema), read(os.path.join(KIT, "SCHEMA.md")))
 
 
+class RepoReasonTest(unittest.TestCase):
+    """Audit 0.1.10, review C: odmietnuté `repo` povie presný dôvod."""
+
+    def test_exact_reason(self):
+        for repo in ("wiki", "tools/wiki", "../x"):
+            with self.assertRaises(WikiError) as ctx:
+                scaffold._check_repo(repo)
+            self.assertIn(config.repo_problem(repo), str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

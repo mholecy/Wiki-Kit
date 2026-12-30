@@ -5,9 +5,11 @@
 archív, ktorý je v ňom a na disku chýba, build zastaví.
 """
 import os
+import shlex
 
 from . import schema
-from .pages import _code_spans, decision_id, list_pages, load_pages
+from .config import RepoPlace, fold_path
+from .pages import _code_spans, decision_id, list_pages, load_pages, nfc
 from .records import NOT_A_FILE, Records
 from .util import WikiError, git, natural_key, plural, unreadable_reason, write, words
 
@@ -307,7 +309,7 @@ def planned_registers(records):
     return dict(register_steps(records))
 
 
-def missing_register(reg):
+def missing_register(cfg, reg):
     """Veta o živom registri, ktorý na disku nie je (alebo sa k nemu nedá dostať), alebo None. Chýbajúci register
     nie je prázdny: `build` by ho založil prázdny a stratu by zakryl."""
     if reg.exists:
@@ -315,31 +317,59 @@ def missing_register(reg):
     try:
         os.stat(reg.path)
     except FileNotFoundError:
-        return ("register chýba; obnov ho z gitu (`git checkout HEAD -- %s`), alebo ak má byť naozaj prázdny, založ ho "
-                "s obsahom `[]`" % reg.relpath)
+        return ("register chýba; obnov ho z gitu (`%s`), alebo ak má byť naozaj prázdny, založ ho "
+                "s obsahom `[]`" % _restore(cfg, [reg.relpath]).get(reg.relpath, "git checkout HEAD -- " + reg.relpath))
     except OSError as exc:
         return unreadable_reason(exc)
     return NOT_A_FILE
 
 
 def lost_archives(cfg, records, names=None):
-    """Cesty archívov registrov, ktoré sú v poslednom commite, ale na disku chýbajú. Archív, ktorý ešte nevznikol,
-    ani projekt bez gitu nevadí. `names`: len tieto registre. Archívy nenačíta."""
+    """[(cesta, veta)] archívov registrov, ktoré sú v poslednom commite, ale na disku chýbajú. Archív, ktorý ešte
+    nevznikol, ani projekt bez gitu nevadí. `names`: len tieto registre. Archívy nenačíta."""
     rels = [records.archive.relpath(name) for name in (records.archive if names is None else names)]
     gone = [rel for rel in rels if not os.path.lexists(os.path.join(cfg.root, rel))]
-    if not gone:
-        return []
+    return [(rel, "archív je v poslednom commite, ale na disku chýba; obnov ho z gitu (`%s`), alebo ak ho naozaj "
+                  "nechceš, založ ho s obsahom `[]`" % command)
+            for rel, command in sorted(_restore(cfg, gone).items())]
+
+
+def _restore(cfg, rels):
+    """{cesta: príkaz, ktorý ju obnoví z posledného commitu} pre tie z `rels`, ktoré v ňom sú.
+    Git môže mať priečinok zapísaný inak než disk (`Wiki/`); platí to, len keď disk písmená nerozlišuje. Cestu
+    v inom zápise git nenájde, preto príkaz menuje tú z gitu. Projekt v podpriečinku má cestu od koreňa repa (`top`),
+    lebo git by k nej pridal priečinok, ako je na disku; `literal`: `[a]` v jeho názve nie je vzor."""
+    if not rels:
+        return {}
     try:
-        res = git(["ls-tree", "--name-only", "HEAD", "--"] + gone, cfg.root, check=False)
+        place = RepoPlace(cfg.root)
+        res = git(["ls-tree", "-r", "-z", "--name-only", "HEAD"], place.top, check=False)
     except WikiError:
-        return []
-    return sorted(set(gone) & set(res.stdout.split("\n"))) if res.returncode == 0 else []
+        return {}
+    known = {}
+    for path in res.stdout.split("\0") if res.returncode == 0 else []:
+        own = place.own(path)
+        if own is not None:
+            known.setdefault(fold_path(own), []).append(path)
+    out = {}
+    for rel in rels:
+        exact = place.project + "/" + rel if place.project else rel
+        found = known.get(fold_path(rel), [])
+        if exact in found or found and _folds_case(cfg.root):
+            path = exact if exact in found else found[0]
+            # NFD: git na macOS by cestu z príkazového riadka zložil do NFC a v commite ju nenašiel
+            out[rel] = "git %scheckout HEAD -- %s" % (
+                "-c core.precomposeunicode=false " if path != nfc(path) else "",
+                shlex.quote(":(top,literal)" + path if place.project else path))
+    return out
 
 
-def lost_archive(rel):
-    """Veta o archíve z `lost_archives`."""
-    return ("archív je v poslednom commite, ale na disku chýba; obnov ho z gitu (`git checkout HEAD -- %s`), alebo ak "
-            "ho naozaj nechceš, založ ho s obsahom `[]`" % rel)
+def _folds_case(root):
+    """Je `WIKI/` na disku ten istý priečinok ako `wiki/`? Archív chýba, preto sa jeho dve cesty porovnať nedajú."""
+    try:
+        return os.path.samefile(os.path.join(root, "wiki"), os.path.join(root, "WIKI"))
+    except OSError:
+        return False
 
 
 def require_archives(cfg, records, what, names=None):
@@ -347,13 +377,13 @@ def require_archives(cfg, records, what, names=None):
     s `--all` by tvrdil, že položka neexistuje: odmietnuť."""
     lost = lost_archives(cfg, records, names)
     if lost:
-        raise WikiError("%s:\n%s" % (what, "\n".join("  %s: %s" % (rel, lost_archive(rel)) for rel in lost)))
+        raise WikiError("%s:\n%s" % (what, "\n".join("  %s: %s" % pair for pair in lost)))
 
 
 def require_buildable(cfg, records, new=False):
     """WikiError s dôvodom, keď by build nemal nič zapísať. Pýta sa aj `check`, aby neradil build, ktorý
     odmietne. `new`: wiki práve založil `init`, archív v poslednom commite patril inej."""
-    missing = [(reg.relpath, missing_register(reg)) for reg in records.live.values() if not reg.exists]
+    missing = [(reg.relpath, missing_register(cfg, reg)) for reg in records.live.values() if not reg.exists]
     if missing:
         raise WikiError("nič som nezapísal, chýbajúci register nie je prázdny:\n" +
                         "\n".join("  %s: %s" % pair for pair in missing))

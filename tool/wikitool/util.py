@@ -31,6 +31,39 @@ def read(path):
         return fh.read()
 
 
+def decode_text(data):
+    """Bajty (obsah z gitu) ako text rovnako, ako ich zo súboru číta `read`."""
+    return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig").read()
+
+
+# Riadiace znaky, oddeľovače U+2028 a U+2029, ktoré tiež lámu riadok, a náhradné znaky, ktoré sa nedajú zapísať.
+_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+
+
+def one_line(value):
+    """Je hodnota z YAML neprázdny text v jednom riadku bez riadiacich znakov (okrajové medzery nevadia)?
+
+    Pevná medzera, diakritika a spojky v emoji sú v poriadku."""
+    text = value.strip() if isinstance(value, str) else ""
+    return bool(text) and not _CONTROL.search(text)
+
+
+def output_line(text):
+    """Jeden riadok výstupu: znaky, ktoré by ho zlomili alebo ovládali terminál, ako `\\x1b`. Neškodné neviditeľné
+    znaky (pevná medzera, spojky v emoji) ostanú, inak by boli mená nečitateľné; tie ukáže `printable`."""
+    return _CONTROL.sub(lambda match: repr(match.group())[1:-1], text)
+
+
+def output_text(lines):
+    """Výstup príkazu z riadkov; čo je jeden riadok v zozname, ostane jedným aj na obrazovke."""
+    return "\n".join(output_line(line) for line in lines)
+
+
+def printable(text):
+    """Text do hlášky: riadiace a neviditeľné znaky ako `\\x00`, inak bez zmeny."""
+    return text if text.isprintable() else repr(text)[1:-1]
+
+
 def plural(count, one, few, many):
     """Číslo a tvar slova za ním: 1 → `one`, 2 až 4 → `few`, 0 a 5+ → `many`.
 
@@ -107,7 +140,8 @@ def natural_key(value):
 
 # Príkazy, ktoré nič nemenia a ktorých výsledok nezávisí od globálnej konfigurácie.
 # `config` a `var` sem nepatria: bez globálnej konfigurácie by vrátili inú odpoveď.
-GIT_READONLY = ("log", "diff", "status", "rev-parse", "cat-file", "ls-files", "show", "merge-base", "ls-tree")
+GIT_READONLY = ("log", "diff", "status", "rev-parse", "cat-file", "ls-files", "show", "merge-base", "ls-tree",
+                "diff-files")
 
 
 def _config_trouble(stderr):
@@ -130,7 +164,10 @@ def git(args, cwd, check=True):
         res = run(None)
     except OSError as exc:
         raise WikiError("git sa nedá spustiť: %s" % exc) from None
-    if res.returncode != 0 and args and args[0] in GIT_READONLY and _config_trouble(res.stderr):
+    command = list(args)
+    while command[:1] == ["-c"]:        # `-c kľúč=hodnota` pred príkazom
+        command = command[2:]
+    if res.returncode != 0 and command and command[0] in GIT_READONLY and _config_trouble(res.stderr):
         env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         res = run(env)
     if check and res.returncode != 0:
@@ -152,16 +189,36 @@ class Finding(object):
 
     @property
     def key(self):
-        return "%s|%s|%s" % (self.code, self.path, self.detail)
+        key = "%s|%s|%s" % (self.code, self.path, self.detail)
+        if not re.search("[\0\r\n]", key) and not self.path.startswith("|"):
+            return key
+        # Riadok v baseline: nový riadok v odkaze či názve súboru by ho rozdelil a nález by sa neskryl nikdy. `||`:
+        # tak bežný kľúč nezačína, preto neskryje nález, ktorý má `\n` naozaj napísané ako dva znaky.
+        rest = key[len(self.code):].replace("\\", "\\\\")
+        for char, shown in (("\0", "\\x00"), ("\r", "\\r"), ("\n", "\\n")):
+            rest = rest.replace(char, shown)
+        return "%s|%s" % (self.code, rest)
 
     def render(self):
         where = self.path if self.line is None else "%s:%d" % (self.path, self.line)
         label = "CHYBA" if self.level == "error" else "pozor"
-        return "%s [%s] %s: %s" % (label, self.code, where, self.msg)
+        return output_line("%s [%s] %s: %s" % (label, self.code, where, self.msg))
 
 
 def line_of(text, offset):
     return text.count("\n", 0, offset) + 1
+
+
+_EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+")
+
+
+def check_email(email, derived=False):
+    """E-mail ide do wiki.yaml, CLAUDE.md aj do git config: najprv musí vyzerať ako e-mail."""
+    if email and not _EMAIL.fullmatch(email):
+        if derived:
+            raise WikiError("git config user.email `%s` nie je e-mailová adresa; nastav platný e-mail alebo zadaj "
+                            "--email; nič som nezapísal" % email)
+        raise WikiError("--email `%s` nie je e-mailová adresa; nič som nezapísal" % email)
 
 
 def first_commit_hint(target, message):

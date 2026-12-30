@@ -6,14 +6,17 @@ Spustenie: cd tool/tests && python3 -m unittest test_query_cli -v
 import contextlib
 import io
 import os
+import re
+import subprocess
 import sys
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from support import EMAIL, TASK, TOPIC_HEAD, Base, OrgBase, sh  # noqa: E402
+from support import EMAIL, TASK, TOOL, TOPIC_HEAD, Base, OrgBase, lock, run_split, sh  # noqa: E402
 
-from wikitool import cli, query, scaffold, schema  # noqa: E402
+from wikitool import build, cli, config, hooks, query, scaffold, schema  # noqa: E402
+from wikitool.pages import Page  # noqa: E402
 from wikitool.util import read, write  # noqa: E402
 
 
@@ -96,6 +99,51 @@ class CliCommandsTest(CliBase):
                 self.assertEqual(code, 2, (command, bad, out))
                 self.assertNotIn("Traceback", out)
                 self.assertIn("--today musí byť dátum YYYY-MM-DD", out)
+
+
+class ControlCharactersTest(CliBase):
+    """Riadiaci znak z registra, stránky či správy commitu neovláda terminál a položka ostane na riadku (B-20)."""
+    RED = "\x1b[31m"
+
+    def assertLine(self, out, line):
+        self.assertTrue(out.replace("\n", "").isprintable(), ascii(out))
+        self.assertIn(line, out.split("\n"), ascii(out))
+
+    def test_listings(self):
+        self.put("wiki/records/tasks.yaml", TASKS.replace("title: Zmluva", 'title: "Zml\\e[31muva\\nA9  P1"'))
+        self.put("wiki/records/questions.yaml", QUESTIONS.replace("'Kedy príde server?'", '"Kedy\\e[31m\\nserver?"'))
+        head = "A1  P1  in_progress  jana-novakova  [brana-a]  Zml\\x1b[31muva\\nA9  P1"
+        self.assertLine(self.wiki("tasks")[1], head)
+        self.assertLine(self.wiki("questions")[1], "Q-001  open  → peter-kral  Kedy\\x1b[31m\\nserver?")
+        out = self.wiki("agenda", "--today", "2026-01-10", "jana-novakova")[1]
+        self.assertTrue(out.replace("\n", "").isprintable(), ascii(out))
+        self.assertEqual(len([line for line in out.split("\n") if "Zml\\x1b[31muva\\nA9  P1" in line]), 1, out)
+
+    def test_find_and_recent(self):
+        self.put("wiki/topics/sklad.md", TOPIC_HEAD + "# Sklad\nzásoby %sčervené\n" % self.RED)
+        self.assertLine(self.wiki("find", "zásoby")[1], "  9: zásoby \\x1b[31mčervené")
+        sh(["git", "add", "-A"], self.root)
+        res = sh(["git", "commit", "-q", "--no-verify", "-m", "update: %sa\n\ntelo %sb" % (self.RED, self.RED)], self.root)
+        self.assertEqual(res.returncode, 0, res.stdout)
+        out = self.wiki("recent")[1]
+        self.assertLine(out, "    telo \\x1b[31mb")
+        self.assertIn(" update: \\x1b[31ma\n", out)
+
+    def test_invariants(self):
+        self.put("wiki/checks/invariants.yaml", '- {id: I1, question: "Kto\\e[31m?", must_contain: ["ja\\e[31mna"], reviewed: 2026-01-02}\n')
+        self.assertLine(self.wiki("invariants")[1], "I1: Kto\\x1b[31m?")
+        self.put("odpovede.yaml", '"I1": nik\n"I\\e[31m2\\n": x\n')
+        out = self.wiki("invariants", "--grade", self.path("odpovede.yaml"))[1]
+        self.assertTrue(out.replace("\n", "").isprintable(), ascii(out))
+        self.assertIn("pozor: I\\x1b[31m2\\n nie je v ", out)
+
+    def test_error_and_refused_commit(self):
+        self.assertLine(self.wiki("tasks", "--gate", "x%s" % self.RED)[1],
+                        "wiki: `--gate x\\x1b[31m`: bránu (wiki/wiki.yaml) nepoznám")
+        write(self.path("msg.txt"), "zle%s\n" % self.RED)
+        code, out = self.wiki("hook", "commit-msg", self.path("msg.txt"))
+        self.assertEqual(code, 1, out)
+        self.assertTrue(out.replace("\n", "").isprintable(), ascii(out))
 
 
 # --- CLI1: skrytý príkaz `hook` --------------------------------------------------------------
@@ -450,6 +498,67 @@ class AgendaPeopleRegisterTest(OrgBase):
         self.assertNotIn("Traceback", out)
 
 
+class TerminalOutputTest(CliBase):
+    """B-20: znak z cesty, argumentu či chyby systému neovláda terminál ani v príkazoch, ktoré nič nevypisujú z wiki."""
+    ESC = "\x1b[31m"
+
+    def assertClean(self, result, code, *texts):
+        self.assertEqual(result[0], code, result)
+        self.assertTrue(result[1].replace("\n", "").isprintable(), ascii(result[1]))
+        for text in ("\\x1b[31m",) + texts:
+            self.assertIn(text, result[1])
+
+    def test_new_project_and_org(self):
+        for name, args in (("novy", ["init", "--name", "P"]), ("prevzaty", ["init", "--name", "P", "--adopt"]),
+                           ("org", ["init-org"])):
+            path = os.path.join(self.tmp, name + self.ESC)
+            if name == "prevzaty":
+                sh(["git", "init", "-q", path], self.tmp)
+            self.assertClean(run_cli(args + [path, "--email", EMAIL]), 0, name)
+
+    def test_guard_and_refused_hooks(self):
+        clone = os.path.join(self.tmp, "klon" + self.ESC)
+        sh(["git", "init", "-q", clone], self.tmp)
+        self.assertClean(self.wiki("guard-repo", clone, "--install"), 0, "stráž nasadená")
+        error = hooks.HookWriteError("/x" + self.ESC, OSError(13, "nie"))
+        with mock.patch.object(hooks, "install_own", side_effect=error):
+            self.assertClean(self.wiki("hooks"), 1, "spusti sám v termináli", "\n    ")
+
+    def test_upgrade(self):
+        with mock.patch.object(scaffold, "upgrade", return_value=["kit " + self.ESC]):
+            self.assertClean(self.wiki("upgrade"), 0, "- kit ")
+
+    def test_system_error(self):
+        error = PermissionError(13, "Permission denied", "/x" + self.ESC)
+        with mock.patch.object(build, "run", side_effect=error), mock.patch.object(cli, "_drop_output"):
+            self.assertClean(self.wiki("build"), 2, "príkaz som nedokončil")
+
+    def test_line_break_in_a_path(self):
+        path = os.path.join(self.tmp, "a\nb")
+        for args in (["init", path, "--name", "P"], ["init-org", path + "2"]):
+            out = run_cli(args + ["--email", EMAIL])[1]
+            self.assertIn("a\\nb", out.split("\n")[0])
+        for number in "34":
+            sh(["git", "init", "-q", path + number], self.tmp)
+        self.assertIn("a\\nb4\n", run_cli(["init", path + "4", "--name", "P", "--adopt", "--email", EMAIL])[1])
+        self.assertIn("a\\nb3 (zmenené", self.wiki("guard-repo", path + "3", "--install")[1])
+        with mock.patch.object(build, "run", side_effect=PermissionError(13, "nie", "/a\nb")), \
+                mock.patch.object(cli, "_drop_output"):
+            self.assertEqual(self.wiki("build"), (2, "wiki: /a\\nb: nie; príkaz som nedokončil\n"))
+
+    def test_wrong_argument(self):
+        self.assertClean(self.wiki("recent", "-n", "x" + self.ESC), 2, "nie je celé číslo", "usage: wiki recent")
+        self.assertClean(self.wiki("tasks", "--x" + self.ESC), 2, "unrecognized arguments")
+
+    def test_every_output_goes_through_one_place(self):
+        """Nový `print` mimo `say` by dieru otvoril znova."""
+        folder = os.path.dirname(cli.__file__)
+        found = [(name, line.strip()) for name in sorted(os.listdir(folder)) if name.endswith(".py")
+                 for line in read(os.path.join(folder, name)).split("\n")
+                 if re.search(r"\bprint\(|std(out|err)\.write", line)]
+        self.assertEqual(found, [("cli.py", "print(output_text(text.split(\"\\n\")), file=file)")])
+
+
 # --- 0.1.12: stratený archív a register, z ktorého `find` a agenda neberú mená ----------------
 
 class LostArchiveTest(CliBase):
@@ -485,6 +594,40 @@ class LostArchiveTest(CliBase):
         self.assertEqual(code, 0, out)
         self.assertIn("wiki/archive/tasks.yaml", out)
         self.assertNotIn("wiki/archive/tasks.yaml", self.wiki("find", "sklad")[1])
+
+    def test_git_spells_the_folder_in_other_letters(self):
+        """B-22: v gite je `Wiki/archive/…`; build by stratu zakryl novým archívom."""
+        sh(["git", "reset", "-q", "--hard"], self.root)
+        if not os.path.exists(self.path("WIKI")):
+            self.skipTest("disk rozlišuje veľkosť písmen: je to iný priečinok")
+        os.rename(self.path("wiki"), self.path("docasny"))
+        os.rename(self.path("docasny"), self.path("Wiki"))
+        for args in (["rm", "-r", "-q", "--cached", "."], ["add", "-A"], ["commit", "-q", "--no-verify", "-m", "x"]):
+            self.assertEqual(sh(["git"] + args, self.root).returncode, 0)
+        os.remove(self.path("wiki/archive/tasks.yaml"))
+        code, out = self.wiki("build")
+        self.assertEqual(code, 2, out)
+        self.assertFalse(os.path.exists(self.path("wiki/archive/tasks.yaml")))
+        advice = "git checkout HEAD -- Wiki/archive/tasks.yaml"
+        self.assertIn("wiki/archive/tasks.yaml: archív", out)
+        self.assertIn(advice, out)
+        self.assertIn(advice, self.wiki("tasks", "--all")[1])
+        self.assertEqual(sh(advice.split(), self.root).returncode, 0)
+        os.remove(self.path("wiki/records/tasks.yaml"))         # B-24: živý register radí rovnako
+        advice = "git checkout HEAD -- Wiki/records/tasks.yaml"
+        for command in ("build", "check"):
+            self.assertIn(advice, self.wiki(command)[1])
+        self.assertEqual(sh(advice.split(), self.root).returncode, 0)
+        self.assertEqual(self.wiki("build")[0], 0)
+
+    def test_other_folder_on_a_case_sensitive_disk(self):
+        """Keď sú `Wiki/` a `wiki/` naozaj dva priečinky, archív z jedného druhému nechýba."""
+        for path in ("Wiki/archive/tasks.yaml", "wiki/Archive/tasks.yaml", "wiki/archive/Tasks.yaml"):
+            listed = mock.Mock(returncode=0, stdout=path + "\0")
+            with mock.patch.object(build, "git", return_value=listed):
+                for folds in (False, True):
+                    with mock.patch.object(os.path, "samefile", side_effect=lambda one, two: one == two or folds):
+                        self.assertEqual(self.wiki("tasks", "--all")[0], 2 if folds else 0, (path, folds))
 
     def test_missing_id_is_not_advised_to_use_all_twice(self):
         sh(["git", "checkout", "HEAD", "--", "wiki/archive/tasks.yaml"], self.root)
@@ -529,6 +672,131 @@ class AliasRegisterTest(OrgBase):
         code, out = self.wiki("agenda", "Peťo")
         self.assertEqual(code, 2, out)
         self.assertIn("register wiki/records/people.yaml chýba", out)
+
+
+class MainErrorsTest(Base):
+    """Audit 0.1.10, B5: chyba systému je jedna veta s kódom 2, zavretá rúra je ticho, prerušenie je kód 130."""
+
+    def test_os_error_is_one_sentence(self):
+        self.put("wiki/records/glossary.yaml", "- {term: sklad, meaning: Budova}\n")
+        lock(self, self.path("wiki/records"))
+        res = run_split(self.root, "build")
+        self.assertEqual(res.returncode, 2, res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertEqual(len(res.stderr.strip().split("\n")), 1, res.stderr)
+        self.assertIn("wiki/records", res.stderr)
+        self.assertIn("Permission denied", res.stderr)
+
+    def test_os_error_without_file_name(self):
+        with mock.patch.object(query, "tasks", side_effect=OSError("disk je preč")):
+            code, out = self.wiki("tasks")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out, "wiki: disk je preč; príkaz som nedokončil\n")
+
+    def test_keyboard_interrupt_is_130(self):
+        with mock.patch.object(query, "tasks", side_effect=KeyboardInterrupt):
+            code, out = self.wiki("tasks")
+        self.assertEqual(code, 130)
+        self.assertNotIn("Traceback", out)
+
+    def test_programming_error_is_not_hidden(self):
+        with mock.patch.object(query, "tasks", side_effect=RuntimeError("chyba nástroja")):
+            with self.assertRaises(RuntimeError):
+                self.wiki("tasks")
+
+    def closed_pipe(self, unbuffered, *args):
+        """Nástroj so stdout do rúry, ktorú už nikto nečíta (ako `wiki … | head -0`)."""
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            return subprocess.run([sys.executable, os.path.join(TOOL, "wiki"), "--root", self.root] + list(args),
+                                  env=dict(os.environ, PYTHONUNBUFFERED=unbuffered), stdout=writer,
+                                  stderr=subprocess.PIPE, universal_newlines=True)
+        finally:
+            os.close(writer)
+
+    def test_broken_pipe_is_quiet(self):
+        self.put("wiki/work/dlha.md", "slovo\n" * 20000)
+        for args in (("version",), ("schema", "tasks"), ("find", "slovo", "--limit", "20000"), ("--help",),
+                     ("tasks", "--help"), ()):
+            for unbuffered in ("", "1"):        # s PYTHONUNBUFFERED zlyhá už zápis, nie až flush na konci
+                res = self.closed_pipe(unbuffered, *args)
+                self.assertEqual(res.stderr, "", (args, unbuffered))
+                self.assertEqual(res.returncode, 141, (args, unbuffered))
+
+    def test_closed_stdout_and_failed_write_do_not_crash(self):
+        tool = [sys.executable, os.path.join(TOOL, "wiki"), "version"]
+        res = subprocess.run(["sh", "-c", '"$@" >&-', "sh"] + tool, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        for closed in (">&-", ">&- 2>&-"):          # nápoveda ide na stderr, alebo nemá kam
+            res = subprocess.run(["sh", "-c", '"$@" ' + closed, "sh"] + tool[:2] + ["--help"], stderr=subprocess.PIPE,
+                                 universal_newlines=True)
+            self.assertEqual((res.returncode, "usage: wiki" in res.stderr), (0, "2" not in closed), res.stderr)
+        for command in ("version", "--help"):
+            for unbuffered in ("", "1"):
+                with open(os.devnull) as only_read:         # zápis zlyhá ako na plnom disku
+                    res = subprocess.run(tool[:2] + [command], env=dict(os.environ, PYTHONUNBUFFERED=unbuffered),
+                                         stdout=only_read, stderr=subprocess.PIPE, universal_newlines=True)
+                self.assertEqual(res.returncode, 2, (command, unbuffered, res.stderr))
+                self.assertEqual(len(res.stderr.strip().split("\n")), 1, res.stderr)
+                self.assertIn("príkaz som nedokončil", res.stderr)
+
+
+DECISION = ("---\ntitle: Zálohy raz denne\ntype: decision\nstatus: %s\ndate: 2026-01-02\n%s---\n# D-001\n")
+
+
+class DecisionPeopleOrgTest(OrgBase):
+    """Audit WS-R2, C3: kto rozhoduje, v org vrstve a v agende."""
+
+    def test_org_slug_is_known(self):
+        self.make_org()
+        self.put("wiki/decisions/D-001-zalohy.md", DECISION % ("proposed", "decided_by: eva-mala\n"))
+        self.assertNotIn("unknown-person", self.codes())
+
+    def test_agenda_lists_open_decisions(self):
+        self.make_org()
+        self.put("wiki/decisions/D-001-zalohy.md", DECISION % ("proposed", "proposed_by: jana-novakova\n"
+                                                                "decided_by: eva-mala\n"))
+        for ident, title, status, people in (
+                ("D-002-sklad", "Sklad", "proposed", "proposed_by: eva-mala\n"),
+                ("D-003-hotove", "Hotové", "decided", "decided_by: eva-mala\n"),
+                ("D-004-ine", "Iné", "proposed", "proposed_by: eva-mala\ndecided_by: jana-novakova\n")):
+            self.put("wiki/decisions/%s.md" % ident, DECISION.replace("D-001", ident[:5]).replace(
+                "Zálohy raz denne", title) % (status, people))
+        code, out = self.wiki("agenda", "--today", "2026-01-10", "eva-mala")
+        self.assertEqual(code, 0, out)
+        self.assertIn("\nRozhoduje\n", out)
+        section = out.split("\nRozhoduje\n")[1].split("\n\n")[0]
+        self.assertIn("D-001  Zálohy raz denne", section)
+        self.assertIn("Test", section)
+        self.assertIn("D-002  Sklad", section)
+        self.assertIn("`proposed_by`", section.split("D-002")[1].split("\n")[0])  # kto rozhodne, nik neurčil
+        for absent in ("D-003", "D-004"):
+            self.assertNotIn(absent, out)
+        self.assertIn("rozhoduje 2", out.strip().split("\n")[-1])
+        code, out = self.wiki("agenda", "--today", "2026-01-10", "jana-novakova")
+        self.assertIn("D-004", out)
+        self.assertNotIn("D-001", out)
+
+
+class OpenDecisionsLoadTest(Base):
+    """Audit WS-R2, review: agenda číta len stránky rozhodnutí."""
+
+    def test_only_decision_pages_are_loaded(self):
+        from wikitool import agenda
+        self.put("wiki/decisions/D-001-zalohy.md", DECISION % ("proposed", "proposed_by: jana-novakova\n"))
+        self.put("wiki/topics/sklad.md", TOPIC_HEAD + "# Sklad\n")
+        seen = []
+        real = Page.__init__
+
+        def spy(page, root, relpath):
+            seen.append(relpath)
+            real(page, root, relpath)
+        with mock.patch.object(Page, "__init__", spy):
+            found, broken = agenda._open_decisions(config.load(self.root))
+        self.assertEqual([ident for ident, _meta in found], ["D-001"])
+        self.assertEqual(broken, [])
+        self.assertEqual(seen, ["wiki/decisions/D-001-zalohy.md"])
 
 
 if __name__ == "__main__":

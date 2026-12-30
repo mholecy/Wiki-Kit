@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Audit 0.1.10, C9, C10, C11: `init` v neprázdnom priečinku, odkazy mimo projektu, verejné domény.
+"""`wiki init` v neprázdnom priečinku: čo je v prvom commite, odkazy mimo projektu.
 
-Spustenie: cd tool/tests && python3 -m unittest test_audit_c_scaffold -v"""
+Spustenie: cd tool/tests && python3 -m unittest test_init_folder -v
+"""
 import os
 import shutil
 import sys
@@ -9,9 +10,9 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from support import EMAIL, KIT, Base, sh, snapshot  # noqa: E402
+from support import EMAIL, sh, snapshot  # noqa: E402
 
-from wikitool import config, scaffold  # noqa: E402
+from wikitool import scaffold  # noqa: E402
 from wikitool.util import WikiError, read, write  # noqa: E402
 
 
@@ -50,7 +51,7 @@ class FolderBase(unittest.TestCase):
 
 
 class InitNonEmptyTest(FolderBase):
-    """C9: prvý commit má len to, čo zapísal `init`."""
+    """Audit 0.1.10, C9: prvý commit má len to, čo zapísal `init`."""
 
     def test_unrelated_and_staged_files_stay_as_they_were(self):
         self.git("init", "-q")
@@ -132,7 +133,7 @@ class InitNonEmptyTest(FolderBase):
 
 
 class OutsideLinkTest(FolderBase):
-    """C10: cez priečinok, ktorý je odkazom mimo projektu, sa nezapisuje; cesta je vo výpise."""
+    """Audit 0.1.10, C10: cez priečinok, ktorý je odkazom mimo projektu, sa nezapisuje; cesta je vo výpise."""
 
     def assertUntouched(self):
         self.assertEqual([f for _d, _s, files in os.walk(self.outside) for f in files], [])
@@ -184,73 +185,78 @@ class OutsideLinkTest(FolderBase):
         self.assertEqual(self.git("status", "--porcelain"), "?? .claude\n")
 
 
-class UpgradeLinkTest(Base):
-    """C10: `upgrade` a inštalácia skillov."""
+class InitCommitTest(FolderBase):
+    """Audit 0.1.10, review C, F3, F9: prvý commit nikdy neberie to, čo pripravil používateľ."""
 
-    def move_out(self, rel):
-        """Priečinok projektu presunie mimo neho a nechá naň odkaz; vráti jeho nové miesto."""
-        out = os.path.join(self.tmp, "mimo-" + os.path.basename(rel))
-        os.rename(self.path(rel), out)
-        os.symlink(out, self.path(rel))
-        return out
+    def test_everything_ignored_means_no_commit(self):
+        self.git("init", "-q")
+        self.put("moje.txt", "moje\n")
+        self.git("add", "moje.txt")
+        self.put(".gitignore", "*\n")
+        for email in (EMAIL, None):
+            if email is None:
+                shutil.rmtree(self.path("wiki"))
+                shutil.rmtree(self.path("tools"))
+                os.remove(self.path("CLAUDE.md"))
+                self.git("config", "--unset", "user.email")
+            result = self.init(email=email)
+            self.assertFalse(result.ok)
+            self.assertTrue(any("prvý commit som nerobil" in n for n in result.notes), result.notes)
+            self.assertFalse(any("commit -q" in n for n in result.notes), result.notes)
+            self.assertEqual(self.git("status", "--porcelain"), "A  moje.txt\n")
 
-    def test_upgrade_refuses_linked_folders(self):
-        for rel in ("tools", "wiki/templates", "wiki"):
-            out = self.move_out(rel)
-            before = snapshot(out)
-            for finish in (False, True):
-                with self.assertRaises(WikiError) as ctx:
-                    scaffold.upgrade(config.load(self.root), kit=KIT, finish=finish)
-                self.assertIn("`%s`" % rel, str(ctx.exception))
-                self.assertEqual(snapshot(out), before)
-            os.remove(self.path(rel))
-            os.rename(out, self.path(rel))
+    def start(self, committed, now=None, staged=False):
+        self.git("init", "-q")
+        self.git("config", "user.email", EMAIL)
+        self.git("config", "user.name", "Tester")
+        self.put("a.txt", "a\n")
+        if committed:
+            self.put(".gitignore", committed)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "prvý")
+        if now:
+            self.put(".gitignore", now)
+        if staged:
+            self.git("add", ".gitignore")
 
-    def test_linked_skill_is_skipped_and_the_rest_installed(self):
-        out = self.move_out(".claude/skills/wiki-check")
-        write(os.path.join(out, "SKILL.md"), "cudzí\n")
-        before = snapshot(out)
-        other = self.path(".claude/skills/wiki-audit/SKILL.md")
-        os.remove(other)
-        notes = scaffold.install_skills(KIT, self.root)
-        self.assertEqual(snapshot(out), before)
-        self.assertTrue(os.path.isfile(other))
-        self.assertTrue(any("`.claude/skills/wiki-check`" in n for n in notes), notes)
-        installed = [n for n in notes if n.startswith("skilly v .claude/skills/")][0]
-        self.assertNotIn("wiki-check", installed)
+    def test_user_edits_in_gitignore_stay_out(self):
+        for number, (committed, staged) in enumerate(((None, False), ("*.log\n", False), ("*.log\n", True))):
+            self.target = os.path.join(self.tmp, "p%d" % number)
+            os.makedirs(self.target)
+            self.start(committed, "*.log\nmoje-tajne/\n", staged)
+            result = self.init()
+            self.assertTrue(result.ok, result.notes)
+            self.assertNotIn(".gitignore", self.git("show", "--name-only", "--format=", "HEAD").split("\n"))
+            self.assertIn("moje-tajne/", read(self.path(".gitignore")))
+            self.assertIn("/tools/wiki.tmp-*/", read(self.path(".gitignore")))
+            self.assertTrue(any(".gitignore" in n and "commitni ho sám" in n for n in result.notes), result.notes)
 
-    def test_linked_gitignore_is_left_alone(self):
-        out = os.path.join(self.tmp, "gitignore")
-        write(out, "*.log\n")
-        os.remove(self.path(".gitignore"))
-        os.symlink(out, self.path(".gitignore"))
-        notes = scaffold._finish(config.load(self.root), KIT)
-        self.assertTrue(os.path.islink(self.path(".gitignore")))
-        self.assertEqual(read(out), "*.log\n")
-        self.assertTrue(any(".gitignore" in n and "odkaz" in n for n in notes), notes)
+    def test_linked_gitignore_has_one_note(self):
+        """Do odkazu sa nezapisuje; o necommitnutých zmenách používateľa to nič nehovorí."""
+        self.start(None)
+        write(os.path.join(self.tmp, "spolocny"), "*.log\n")
+        os.symlink(os.path.join(self.tmp, "spolocny"), self.path(".gitignore"))
+        result = self.init()
+        self.assertTrue(result.ok, result.notes)
+        self.assertNotIn(".gitignore", self.git("show", "--name-only", "--format=", "HEAD").split("\n"))
+        about = [n for n in result.notes if ".gitignore" in n]
+        self.assertEqual(len(about), 1, about)
+        self.assertIn("odkaz", about[0])
 
+    def test_init_after_removed_wiki_finishes(self):
+        """Posledný commit má archív wiki, ktorú vlastník zmazal: nová wiki ho nehľadá."""
+        self.start(None)
+        self.put("wiki/archive/tasks.yaml", "[]\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "stará wiki")
+        shutil.rmtree(self.path("wiki"))
+        self.assertTrue(self.init().ok)
 
-class FreemailTest(unittest.TestCase):
-    """C11: doména verejnej pošty by povolila každú adresu na nej; adresa autora je povolená aj tak."""
-
-    def domains(self, email):
-        return scaffold._values(KIT, "/tmp/x", "P", None, email)["DOMAINS_YAML"]
-
-    def test_domains(self):
-        for domain in ("gmail.com", "Outlook.com", "icloud.com", "seznam.cz", "azet.sk", "zoznam.sk", "centrum.sk"):
-            self.assertEqual(self.domains("jana@" + domain), '["example.com"]', domain)
-        self.assertEqual(self.domains("jana@firma.example"), '["example.com", "firma.example"]')
-
-    def test_author_address_is_allowed_by_check(self):
-        tmp = tempfile.mkdtemp(prefix="wikitest-")
-        self.addCleanup(shutil.rmtree, tmp, True)
-        root = os.path.join(tmp, "p")
-        scaffold.init(root, "P", email="jana@gmail.com", commit=False)
-        write(os.path.join(root, "raw", "2026-01-01-x.txt"), "od jana@gmail.com\n")
-        tool = [sys.executable, os.path.join(root, "tools", "wiki", "wiki"), "check"]
-        self.assertNotIn("[email]", sh(tool, root).stdout)
-        write(os.path.join(root, "raw", "2026-01-01-x.txt"), "od iny@gmail.com\n")
-        self.assertIn("[email]", sh(tool, root).stdout)
+    def test_clean_gitignore_is_committed(self):
+        self.start("*.log\n")
+        self.assertTrue(self.init().ok)
+        self.assertIn(".gitignore", self.git("show", "--name-only", "--format=", "HEAD").split("\n"))
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
 
 if __name__ == "__main__":

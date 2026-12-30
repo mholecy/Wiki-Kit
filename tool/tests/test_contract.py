@@ -4,12 +4,15 @@
 - dokumentované `wiki <príkaz> --prepínač` existujú v `cli.parser()`,
 - kódy nálezov, ktoré menuje skill `wiki-check`, `check.py` naozaj hlási,
 - staré kity v `fixtures/` sú tie správne verzie a nič neprezradia,
+- CI má pripnuté verzie,
 - kópia vzorového projektu (`support.new_project`) je rovnocenná čerstvému `init`.
 
 Spustenie: cd tool/tests && python3 -m unittest test_contract -v"""
 import ast
+import contextlib
 import glob
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -118,6 +121,16 @@ class GoldenProjectTest(TmpCase):
         self.assertIn('repo: "app"', read(os.path.join(app, "wiki", "wiki.yaml")))
         self.assertIn("Beta", read(os.path.join(beta, "CLAUDE.md")))
         self.assertNotIn("Beta", read(os.path.join(plain, "CLAUDE.md")))
+
+    def test_commit_starts_no_background_maintenance(self):
+        """Údržba gitu na pozadí by menila `.git` vzoru, kým sa kopíruje (`shutil.Error`)."""
+        root = new_project(os.path.join(self.tmp, "a"))
+        trace = os.path.join(self.tmp, "trace")
+        res = sh(["git", "commit", "-q", "--no-verify", "--allow-empty", "-m", "kit: x"], root,
+                 dict(os.environ, GIT_TRACE=trace))
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn("git commit", read(trace))
+        self.assertNotRegex(read(trace), r"git (maintenance|gc) ")
 
 
 # -- T5a: dokumentované príkazy a prepínače existujú -------------------------------------------------------
@@ -373,8 +386,14 @@ class Docs0110Test(unittest.TestCase):
         return text.split("## Verzia %s\n" % version)[1].split("\n## ")[0]
 
     def test_version_and_sections(self):
-        self.assertEqual(read(os.path.join(TOOL, "VERSION")).strip(), "0.1.12")
-        self.assertIn("(kit 0.1.12)", read(os.path.join(KIT, "SCHEMA.md")).split("\n")[0])
+        self.assertEqual(read(os.path.join(TOOL, "VERSION")).strip(), "0.1.13")
+        self.assertIn("(kit 0.1.13)", read(os.path.join(KIT, "SCHEMA.md")).split("\n")[0])
+        for rel in self.DOCS:
+            section = self.section(rel, "0.1.13")
+            for needle in ("`repos`", "`raw_dirs`", "`raw-dirs`", "immutable", "must_contain"):
+                self.assertIn(needle, section, (rel, needle))
+        for needle in ("--update-baseline", "guard-repo --install", "0.1.12"):
+            self.assertIn(needle, self.section("README.md", "0.1.13"), needle)
         for rel in self.DOCS:
             section = self.section(rel, "0.1.12")
             for needle in ("--all", "unscanned", "org-duplicate", "archív", "kód"):
@@ -407,6 +426,79 @@ class Docs0110Test(unittest.TestCase):
         text = read(os.path.join(KIT, "CONTRIBUTING.md"))
         for needle in ("OWN_HOOKS", "OLD_OWN_HOOKS", "GUARD_VERSION"):
             self.assertIn(needle, text)
+
+
+class SkillTest(unittest.TestCase):
+    """Audit 0.1.10, A13: skill `wiki-check` pozná nové kódy."""
+
+    def test_skill_names_new_codes_within_limit(self):
+        text = read(os.path.join(KIT, "skills", "wiki-check", "SKILL.md"))
+        for code in ("unscanned", "unknown-dir", "immutable"):
+            self.assertIn("`%s`" % code, text)
+        self.assertLess(len(text.split()), 450)
+
+
+class WorkflowTest(unittest.TestCase):
+    """Audit 0.1.10, C12: CI púšťa ruff v pevnej verzii a akcie berie podľa SHA."""
+
+    def setUp(self):
+        self.text = read(os.path.join(KIT, ".github", "workflows", "ci.yml"))
+        self.jobs = yaml.safe_load(self.text)["jobs"]
+
+    def test_actions_are_pinned_to_a_sha_with_a_version(self):
+        lines = [line.strip() for line in self.text.split("\n") if "uses:" in line]
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertRegex(line, r"^- uses: [\w.-]+/[\w.-]+@[0-9a-f]{40}  # v\d+\.\d+\.\d+$")
+
+    def test_ruff_has_a_pinned_version(self):
+        runs = " ; ".join(step.get("run", "") for job in self.jobs.values() for step in job["steps"])
+        self.assertRegex(runs, r"ruff==\d+\.\d+\.\d+")
+        self.assertIn("ruff check .", runs)
+
+
+class DocsFollowupTest(unittest.TestCase):
+    """Audit WS-R2: dokumentácia a drobnosti."""
+
+    def test_staged_help_mentions_index_scan(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.main(["check", "--help"])
+        self.assertIn("navyše prehľadá verziu pripravenú na commit (e-maily, telefóny) a posúdi počet súborov "
+                      "pripravených na commit", " ".join(out.getvalue().split()))
+
+    def test_readme_describes_staged_find_and_filters(self):
+        readme = read(os.path.join(KIT, "README.md"))
+        row = [line for line in readme.split("\n") if line.startswith("| `check` |")][0]
+        self.assertIn("verziu pripravenú na commit", row)
+        find_row = [line for line in readme.split("\n") if line.startswith("| `find <pojem>` |")][0]
+        self.assertIn("diakritik", find_row)
+        self.assertIn("všetky", find_row)
+        missing = readme.split("## Čo v0.1 nemá")[1]
+        self.assertNotIn("aliasy z org vrstvy vo filtroch", missing)
+        self.assertIn("Rozhoduje", [line for line in readme.split("\n") if line.startswith("| `agenda <slug>` |")][0])
+
+    def test_wiki_yaml_explains_empty_trailers(self):
+        text = read(os.path.join(KIT, "template", "wiki", "wiki.yaml"))
+        self.assertIn("`trailers: []`", text)
+
+    def test_agenda_has_no_unused_os_import(self):
+        self.assertNotIn("\nimport os\n", read(os.path.join(KIT, "tool", "wikitool", "agenda.py")))
+
+
+class ReadmeR2Test(unittest.TestCase):
+    """Audit WS-R2, review: README o agende a filtroch osôb."""
+
+    def test_agenda_row_has_comma_after_with(self):
+        readme = read(os.path.join(KIT, "README.md"))
+        row = [line for line in readme.split("\n") if line.startswith("| `agenda <slug>` |")][0]
+        self.assertIn("(`with`), čo zháňa", row)
+
+    def test_org_section_mentions_person_filters(self):
+        readme = read(os.path.join(KIT, "README.md"))
+        line = [row for row in readme.split("\n") if row.startswith("- Slug z org vrstvy platí")][0]
+        self.assertIn("`wiki tasks`", line)
+        self.assertIn("`wiki questions`", line)
 
 
 if __name__ == "__main__":

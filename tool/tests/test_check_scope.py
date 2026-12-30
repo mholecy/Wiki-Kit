@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""Audit 0.1.10, A3, A8, A10: ktoré súbory sa prehľadajú a ako sa dekódujú, čo sa prehľadať nedá,
-nemenné snímky, projekt v podpriečinku väčšieho repa.
+"""`wiki check`: ktoré súbory sa prehľadajú a ako sa dekódujú, čo sa prehľadať nedá, nemenné snímky,
+projekt v podpriečinku väčšieho repa.
 
-Spustenie: cd tool/tests && python3 -m unittest test_audit_a_scope -v
+Spustenie: cd tool/tests && python3 -m unittest test_check_scope -v
 """
 import base64
 import os
 import quopri
 import shutil
 import sys
+import unicodedata
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from support import EMAIL, TODAY, TOPIC_HEAD, Base, put_bytes, sh  # noqa: E402
@@ -63,6 +65,8 @@ class ScopeBase(Base):
 
 
 class CoverageTest(ScopeBase):
+    """Audit 0.1.10, A3: ktoré súbory sa prehľadajú a ako sa dekódujú."""
+
     def test_extensions_in_any_case_raw_and_wiki(self):
         names = ["a%d%s" % pair for pair in enumerate((".md", ".markdown", ".MD", ".Txt", ".vcf", ".VCF", ".log",
                                                        ".xml", ".tsv", ".rtf",
@@ -134,6 +138,8 @@ class CoverageTest(ScopeBase):
 
 
 class UnscannedTest(ScopeBase):
+    """Audit 0.1.10, A3: čo sa prehľadať nedá, sa ohlási."""
+
     def unscanned(self, staged=False):
         return [f for f in self.run_check(staged) if f.code == "unscanned"]
 
@@ -179,6 +185,8 @@ class UnscannedTest(ScopeBase):
 
 
 class ImmutableTest(ScopeBase):
+    """Audit 0.1.10, A8: zmena nemenného zdroja je upozornenie."""
+
     def setUp(self):
         super(ImmutableTest, self).setUp()
         self.put("raw/2026-01-01-call.txt", "Zápis\n")
@@ -212,7 +220,7 @@ class ImmutableTest(ScopeBase):
 
 
 class SubdirProjectTest(Base):
-    """A10: projekt je priečinok väčšieho repa."""
+    """Audit 0.1.10, A10: projekt je priečinok väčšieho repa."""
     def setUp(self):
         super(SubdirProjectTest, self).setUp()
         shutil.rmtree(self.path(".git"))
@@ -240,15 +248,62 @@ class SubdirProjectTest(Base):
     def test_changed_uses_project_paths(self):
         self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n[zlý](nie.md)\n")
         self.build()
-        self.assertIn("wiki/topics/a.md", check.changed_files(config.load(self.root)))
-        code, out = self.wiki("check", "--changed")
-        self.assertIn("nie.md", out)
+        self.assertIn("wiki/topics/a.md:9", self.wiki("check", "--changed")[1])
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "y")
         with open(os.path.join(self.tmp, "mimo.txt"), "w") as handle:
             handle.write("x\n")
+        self.assertNotIn("nie.md", self.wiki("check", "--changed")[1])
         self.git("mv", "proj/wiki/topics/a.md", "proj/wiki/topics/b.md")
-        self.assertEqual(check.changed_files(config.load(self.root)), {"wiki/topics/b.md"})
+        self.assertIn("wiki/topics/b.md:9", self.wiki("check", "--changed")[1])
+
+    def test_changed_with_project_folder_written_differently(self):
+        """Priečinok projektu má na disku iný zápis než v indexe (veľkosť písmen), alebo má názov v NFD."""
+        for name, precompose in (("Proj", "true"), (unicodedata.normalize("NFD", "účty"), "false"),
+                                 (unicodedata.normalize("NFD", "dôkazy"), "true")):
+            self.git("config", "core.precomposeunicode", precompose)
+            self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n")
+            self.put("wiki/topics/b.md", TOPIC_HEAD + "# B\n[starý](nieto.md)\n")
+            self.build()
+            if name != "Proj":
+                self.move(name)
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", name)
+            self.move(name)
+            self.put("wiki/topics/a.md", TOPIC_HEAD + "# A\n[zlý](nie.md)\n")
+            out = self.wiki("check", "--changed")[1]
+            self.assertIn("wiki/topics/a.md:9: odkaz `nie.md`", out, name)
+            if name != "Proj":          # pri inej veľkosti písmen git projekt v indexe nenájde: radšej viac nálezov
+                self.assertNotIn("nieto.md", out, name)
+
+    def move(self, name):
+        old, self.root = self.root, os.path.join(self.tmp, name)
+        os.rename(old, old + "-x")
+        os.rename(old + "-x", self.root)
+
+
+class SensitiveReuseTest(Base):
+    """Audit WS-R2, P5: stránky sa na citlivé údaje nečítajú druhý raz."""
+
+    def test_loaded_pages_are_not_reopened(self):
+        self.put("wiki/topics/sklad.md", TOPIC_HEAD + "# Sklad\n\nkontakt: klient@banka.sk\n")
+        checker = check.Checker(config.load(self.root))
+        opened = []
+        real = open
+
+        def spy(path, *args, **kw):
+            opened.append(str(path))
+            return real(path, *args, **kw)
+        with mock.patch("builtins.open", spy):
+            checker.sensitive()
+        self.assertNotIn(self.path("wiki/topics/sklad.md"), opened)
+        found = [f for f in checker.out if f.code == "email"]
+        self.assertEqual([(f.path, f.line) for f in found], [("wiki/topics/sklad.md", 10)])
+
+    def test_unreadable_page_is_still_scanned_from_bytes(self):
+        put_bytes(self, "wiki/topics/sklad.md", TOPIC_HEAD.encode("utf-8") + b"\xff klient@banka.sk\n")
+        found = [f for f in self.findings() if f.code == "email"]
+        self.assertEqual(len(found), 1)
 
 
 if __name__ == "__main__":

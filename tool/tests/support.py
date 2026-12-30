@@ -22,8 +22,11 @@ import unittest
 sys.dont_write_bytecode = True
 # Testy nesmú závisieť od konfigurácie gitu na stroji: v sandboxe býva nečitateľná
 # a `git init` na nej padne skôr, než sa test začne. Kto ju potrebuje rozbitú, nastaví si ju sám.
-os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+# Vlastná len vypína údržbu na pozadí, ktorá by menila `.git` aj po skončení commitu.
+os.environ["GIT_CONFIG_GLOBAL"] = os.path.join(os.path.dirname(os.path.realpath(__file__)), "gitconfig")
 os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+for _name in ("FORCE_COLOR", "PYTHON_COLORS"):       # novší `argparse` by hlášky zafarbil aj mimo terminálu
+    os.environ.pop(_name, None)
 # Meno autora git inak berie z účtu na stroji; na CI (Linux) je prázdne a commit by zlyhal.
 os.environ.setdefault("GIT_AUTHOR_NAME", "Tester")
 os.environ.setdefault("GIT_COMMITTER_NAME", "Tester")

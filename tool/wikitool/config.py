@@ -4,13 +4,15 @@ import functools
 import itertools
 import os
 import re
+import stat
 import unicodedata
 import warnings
 
 import yaml
 
+from .pages import nfc
 from .records import strict_load
-from .util import WikiError, read, unreadable_reason
+from .util import WikiError, git, one_line, printable, read, unreadable_reason
 
 DEFAULT_LIMITS = {
     "brief_words": 800,          # horná hranica generovaného brief.md
@@ -21,9 +23,10 @@ DEFAULT_LIMITS = {
     "max_files_per_commit": 6,
 }
 GATE_STATUS = ("open", "closed")
-KEYS = ("project", "kit", "kit_version", "repo", "commit_email", "skills", "org", "gates", "allowed_email_domains",
-        "allow_sensitive", "scan_raw", "limits", "guard")
+KEYS = ("project", "kit", "kit_version", "repo", "repos", "commit_email", "skills", "org", "gates", "allowed_email_domains",
+        "allow_sensitive", "scan_raw", "raw_dirs", "limits", "guard")
 RESERVED = ("wiki", "raw", "outbox", "tools")       # priečinky projektu, ktoré nemôžu byť repom tímu
+OWN_REPO = "; repo samotného projektu zapíš presne ako `.`"
 
 
 def _text(value):
@@ -42,15 +45,139 @@ def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def repo_problem(repo):
-    """Prečo `repo` nie je priečinok vnútri projektu (veta), alebo None."""
+def fold_path(path):
+    """Cesta na porovnanie: NFC a bez ohľadu na veľkosť písmen (disk macOS nerozlišuje ani jedno, git áno)."""
+    return nfc(path).lower()
+
+
+def path_inside(rel, folder):
+    """Je cesta `rel` vnútri priečinka `folder` (nie priečinok sám)? Porovnáva sa po častiach ako `fold_path`."""
+    parts, top = fold_path(rel).rstrip("/").split("/"), fold_path(folder).rstrip("/").split("/")
+    return len(parts) > len(top) and parts[:len(top)] == top
+
+
+def paths_overlap(one, two):
+    return fold_path(one).rstrip("/") == fold_path(two).rstrip("/") or path_inside(one, two) or path_inside(two, one)
+
+
+def _git_dir(folder):
+    """Git priečinok, na ktorý ukazuje `.git` v `folder` (priečinok, alebo súbor `gitdir: …`), inak None."""
+    path = os.path.join(folder, ".git")
+    if os.path.isdir(path):
+        return path
+    try:
+        text = read(path)
+    except (OSError, ValueError):
+        return None
+    return os.path.join(folder, text[len("gitdir:"):].strip()) if text.startswith("gitdir:") else None
+
+
+class RepoPlace(object):
+    """Kde je projekt v git repozitári: `top` je koreň repa, v ktorom sa má git púšťať, `project` cesta projektu v ňom
+    (prázdna, keď je projekt koreňom repa) a `problem` dôvod, prečo sa miesto zistiť nedalo, inak None.
+
+    Projekt v podpriečinku väčšieho repa git v hooku poznať nemusí: s GIT_DIR (linkovaný worktree, oddelený git
+    priečinok) berie za koreň priečinok, v ktorom ho spustíš, a vypíše cesty od skutočného koreňa; každá by vypadla
+    z rozsahu skenu. Koreň je potom priečinok nad projektom, ktorého `.git` je práve GIT_DIR. Keď taký nie je
+    (`--git-dir` a `--work-tree`), je to ten, pod ktorým súbory z indexu naozaj ležia. Z názvov sa nič neháda: v repe
+    `a` môžu byť projekty `b/` aj `a/b/`."""
+    # Otázka z iného priečinka: porovnaj aj inode, never monitoru súborov a súbor vynechaný v sparse checkout neber ako
+    # prítomný, keď tu náhodou leží iný s rovnakým názvom.
+    ASK = ["-c", "core.checkStat=default", "-c", "core.fsmonitor=false", "-c", "sparse.expectFilesOutsideOfPatterns=true"]
+    ADVICE = ("v hooku pred `cd` do projektu pridaj riadok "
+              "`export GIT_DIR=\"$(git rev-parse --absolute-git-dir)\" GIT_WORK_TREE=\"$PWD\"`")
+
+    def __init__(self, root):
+        root = os.path.realpath(root)
+        self.top, self.project, self.problem = root, "", None
+        if os.path.lexists(os.path.join(root, ".git")):     # bežný projekt sa gitu na nič nepýta
+            return
+        parts = root.split(os.sep)
+        tops = [os.sep.join(parts[:count]) or os.sep for count in range(len(parts), 0, -1)]     # od projektu nahor
+        active = os.environ.get("GIT_DIR")
+        for top in tops[1:] if active else ():
+            found = _git_dir(top)
+            if found and os.path.realpath(found) == os.path.realpath(os.path.join(top, active)):
+                return self._set(root, top)
+        prefix = git(["rev-parse", "--show-prefix"], root, check=False)
+        if prefix.returncode == 0 and prefix.stdout.strip("\n"):
+            return self._set(root, tops[prefix.stdout.count("/")])
+        if active and len(tops) > 1:
+            # Koreň, ktorý git pozná sám (`core.worktree`, absolútny GIT_WORK_TREE), nezávisí od toho, odkiaľ sa pýtaš.
+            known = git(["rev-parse", "--show-toplevel"], tops[1], check=False)
+            if known.returncode != 0 or os.path.realpath(known.stdout.rstrip("\n")) != root:
+                self._by_files(root, tops)
+
+    def _by_files(self, root, tops):
+        """Koreň je jediný priečinok, od ktorého git aspoň jeden súbor z indexu pozná ako nezmenený. Index si pamätá
+        číslo súboru na disku (inode) aj časy a commit ich pred hookom obnoví, preto kópia s rovnakým názvom a obsahom
+        nevyhrá. Relatívny GIT_DIR a GIT_INDEX_FILE platia od koreňa, z iných priečinkov git repo či index nenájde."""
+        fits, seen, tracked, error = [], {}, False, ""
+        for top in tops:
+            index = git(self.ASK + ["ls-files", "-s", "-v", "-z"], top, check=False)
+            entries = [entry.partition("\t") for entry in index.stdout.split("\0") if entry]
+            # `H 100…`, `H 120…`: súbor alebo symlink, ktorý git naozaj porovnáva; nie submodul, súbor vynechaný v sparse
+            # checkout ani s `--assume-unchanged`
+            paths = set(path for info, _tab, path in entries if info.startswith(("H 100", "H 120")))
+            changed = git(self.ASK + ["diff-files", "--name-only", "-z", "--ignore-submodules=all"], top,
+                          check=False) if paths else index
+            if index.returncode != 0 or changed.returncode != 0:
+                error = error or " ".join((index.stderr or changed.stderr).split()) or "git zlyhal"
+                continue
+            seen[top] = paths
+            tracked = tracked or bool(entries)
+            if paths - set(changed.stdout.split("\0")):
+                fits.append(top)
+        if len(fits) == 1 and not self._moved(root, fits[0], seen) or not tracked and len(seen) == 1:
+            self._set(root, (fits or list(seen))[0])
+        elif not seen:
+            self.problem = "%s; %s" % (error, self.ADVICE)
+        elif tracked or not os.path.isabs(os.environ.get("GIT_INDEX_FILE") or os.sep):
+            self.problem = "koreň repa, v ktorom je projekt, sa nedá zistiť; " + self.ADVICE
+
+    @staticmethod
+    def _moved(root, fit, seen):
+        """Je v indexe súbor projektu, ktorý od iného priečinka na disku je, ale od `fit` nie? Potom je nezmenený súbor
+        vo `fit` len presunutý (`mv` mu inode nechá) a za koreň sa vziať nesmie."""
+        for top, paths in seen.items():
+            if top != fit:
+                inside = fold_path(os.path.relpath(root, top).replace(os.sep, "/")) + "/"
+                if any(fold_path(path).startswith(inside) and os.path.lexists(os.path.join(top, path))
+                       and not os.path.lexists(os.path.join(fit, path)) for path in paths):
+                    return True
+        return False
+
+    def _set(self, root, top):
+        self.top, self.project = top, "" if top == root else os.path.relpath(root, top).replace(os.sep, "/")
+
+    def own(self, path):
+        """Cesta z gitu (od koreňa repa) ako cesta od koreňa projektu, alebo None, keď do projektu nepatrí. Priečinok
+        projektu môže mať git zapísaný inak než disk."""
+        if not self.project:
+            return path
+        return path.split("/", self.project.count("/") + 1)[-1] if path_inside(path, self.project) else None
+
+
+def _shown(value):
+    """Hodnota z wiki.yaml do hlášky: ako v súbore (`null`, `2026-01-02`), riadiace znaky ako `\\x00`."""
+    if isinstance(value, str):
+        return "`%s`" % (printable(value) if value.strip() else '""')
+    return "`null`" if value is None else "`%s`" % (str(value).lower() if isinstance(value, bool) else value)
+
+
+def repo_problem(repo, key="repo"):
+    """Prečo `repo` (alebo položka zoznamu `repos`) nie je priečinok vnútri projektu (veta), alebo None."""
     if not isinstance(repo, str) or not repo.strip() or any(c in repo for c in "\\\n\r") or os.path.isabs(repo) \
-            or ".." in repo.split("/") or os.path.normpath(repo) == ".":
+            or ".." in repo.split("/") or os.path.normpath(repo) == "." \
+            or key != "repo" and (not one_line(repo) or clean_repo(repo) != clean_repo(repo).strip()):
+        if key != "repo":
+            return "`%s`: %s nie je priečinok vnútri projektu (bez `..`, nie absolútna cesta)%s" % (
+                key, _shown(repo), OWN_REPO)
         return "`repo` musí byť priečinok vnútri projektu (bez `..`, nie absolútna cesta), alebo null"
     parts = os.path.normpath(repo).replace(os.sep, "/").lower().split("/")
     if parts[0] in RESERVED and (parts[0] != "tools" or parts[1:2] in ([], ["wiki"])):
-        return ("`repo: %s` je priečinok samotnej wiki; repo tímu patrí do vlastného priečinka (nie %s)"
-                % (repo, ", ".join("`%s/`" % name for name in RESERVED)))
+        return ("`%s: %s` je priečinok samotnej wiki; repo tímu patrí do vlastného priečinka (nie %s)%s"
+                % (key, repo, ", ".join("`%s/`" % name for name in RESERVED), OWN_REPO if key != "repo" else ""))
     return None
 
 
@@ -73,6 +200,76 @@ def domain_problem(value):
 def clean_repo(repo):
     """`./app/` → `app`: jeden tvar cesty pre celý nástroj (odkazy, .gitignore, drift)."""
     return os.path.normpath(repo).replace(os.sep, "/")
+
+
+def _repos(value, repo):
+    """(vyčistené platné položky `repos`, vety o chybách); za jednu zlú položku je jedna veta."""
+    if value is None:
+        return [], []
+    if not isinstance(value, list):
+        return [], ["`repos` musí byť zoznam priečinkov, napr. `repos: [\".\", sluzba]`"]
+    out, problems = [], []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            problems.append("`repos`: položka %s nie je neprázdny text; napíš priečinok, alebo `.`" % _shown(item))
+            continue
+        item = item.strip()
+        problem = repo_problem(item, "repos") if item != "." else None
+        item = clean_repo(item)
+        if problem:
+            problems.append(problem)
+        elif repo and fold_path(item) == fold_path(repo):
+            problems.append("`repos`: `%s` je už v `repo`; sem patria len ďalšie repozitáre" % item)
+        elif fold_path(item) in [fold_path(known) for known in out]:
+            problems.append("`repos`: `%s` je uvedené dvakrát" % item)
+        else:
+            out.append(item)
+    return out, problems
+
+
+def _folder_problem(root, rel):
+    """Prečo `rel` pod koreňom projektu nie je obyčajný priečinok (koniec vety), alebo None."""
+    path, mode = root, 0
+    for part in rel.split("/"):
+        path = os.path.join(path, part)
+        try:
+            mode = os.lstat(path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return "neexistuje; ak priečinok zanikol, odstráň ho z `raw_dirs`"
+        except (OSError, ValueError) as exc:
+            return "sa nedá prečítať (%s)" % (getattr(exc, "strerror", None) or exc)
+        if stat.S_ISLNK(mode):
+            return "vedie cez symlink; napíš skutočný priečinok v projekte"
+    return None if stat.S_ISDIR(mode) else "nie je priečinok"
+
+
+def _raw_dirs(root, value, repos):
+    """(vyčistené platné priečinky z `raw_dirs`, vety o chybách); za jednu zlú položku je jedna veta."""
+    if value is None:
+        return [], []
+    if not isinstance(value, list):
+        return [], ["`raw_dirs` musí byť zoznam priečinkov, napr. `raw_dirs: [docs/zmluvy]`; dovtedy sa v nich nič "
+                    "nekontroluje"]
+    out, problems = [], []
+    for item in value:
+        rel = item.strip().rstrip("/") if one_line(item) else ""
+        if "\\" in rel or any(not part or part.startswith(".") for part in rel.split("/")):
+            problems.append("`raw_dirs`: %s nie je priečinok vnútri projektu (bez `.`, `..`, skrytých priečinkov, `\\` "
+                            "a riadiacich znakov, nie absolútna cesta)" % _shown(item))
+            continue
+        taken = [top for top in ("raw", "wiki", "outbox", "tools/wiki") + tuple(repos) if paths_overlap(rel, top)]
+        known = [other for other in out if paths_overlap(rel, other)]
+        why = _folder_problem(root, rel) if not taken and not known else None
+        if taken:
+            problems.append("`raw_dirs`: `%s` sa prekrýva s `%s/`; originály patria do vlastného priečinka"
+                            % (rel, taken[0]))
+        elif known:
+            problems.append("`raw_dirs`: `%s` sa prekrýva s položkou `%s`; nechaj len jednu" % (rel, known[0]))
+        elif why:
+            problems.append("`raw_dirs`: `%s` %s" % (rel, why))
+        else:
+            out.append(rel)
+    return out, problems
 
 
 _POSIX = {
@@ -166,6 +363,7 @@ class Config(object):
         self.project = _text(data.get("project")) or os.path.basename(root)
         repo = _text(data.get("repo"))
         self.repo = clean_repo(repo) if repo and not repo_problem(repo) else None
+        self.repos, self._repos_problems = _repos(data.get("repos"), self.repo)     # ďalšie repozitáre; `.` = projekt
         self.kit = _path(root, _text(data.get("kit")))
         self.gates = []
         for gate in _list(data.get("gates")):
@@ -178,6 +376,10 @@ class Config(object):
         self.allowed_domains = [str(d).lower() for d in _list(data.get("allowed_email_domains"))]
         self.allow_sensitive = [str(v) for v in _list(data.get("allow_sensitive"))]
         self.scan_raw = data.get("scan_raw", True) is not False
+        # Priečinky s originálmi zdrojov okrem `raw/`. Ich chyby nie sú v problems(): `check` ich hlási pod vlastným
+        # kódom, ktorý baseline neskryje.
+        self.raw_dirs, self.raw_dirs_problems = _raw_dirs(
+            root, data.get("raw_dirs"), [name for name in [self.repo] + self.repos if name not in (None, ".")])
         self.limits = dict(DEFAULT_LIMITS)
         raw_limits = data.get("limits") if isinstance(data.get("limits"), dict) else {}
         for key, value in raw_limits.items():
@@ -192,6 +394,14 @@ class Config(object):
     @property
     def gate_ids(self):
         return [g.get("id") for g in self.gates if isinstance(g, dict)]
+
+    def in_raw_dirs(self, rel):
+        return any(path_inside(rel, folder) for folder in self.raw_dirs)
+
+    def is_original(self, rel):
+        """Patrí cesta (od koreňa projektu) medzi originály zdrojov, teda do `raw/` alebo priečinka z `raw_dirs`?
+        Aj `Raw/…`: tak môže priečinok zapísať git."""
+        return path_inside(rel, "raw") or self.in_raw_dirs(rel)
 
     def problems(self):
         """Chyby v samotnom wiki.yaml (zoznam viet)."""
@@ -246,7 +456,7 @@ class Config(object):
         if repo is not None and str(repo).strip() and (isinstance(repo, (bool, list, dict))
                                                        or repo_problem(str(repo).strip())):
             out.append(repo_problem(repo.strip() if isinstance(repo, str) else None) or repo_problem(None))
-        return out
+        return out + self._repos_problems
 
 
 def find_root(start=None):
