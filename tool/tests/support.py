@@ -65,7 +65,7 @@ GATES = "gates:\n  - {id: brana-a, title: \"Prvé nasadenie\", status: open}\n"
 TOPIC_HEAD = "---\ntitle: Sklad\ntype: topic\nsummary: Ako funguje sklad a čo je rozhodnuté.\nupdated: 2026-01-10\nsources: []\n---\n"
 WORK_HEAD = ("---\ntitle: Práca\ntype: work\nstatus: open\nupdated: %s\nreview: {state: none, by: null}\n"
              "verified: []\nnot_verified: []\n---\n# Práca\n")
-SKILLS = ("wiki-ingest", "wiki-check", "wiki-audit", "wiki-agenda", "wiki-init")
+SKILLS = ("wiki-ingest", "wiki-check", "wiki-audit", "wiki-agenda", "wiki-init", "wiki-intake")
 ORG_PEOPLE = """\
 # ľudia spoloční pre projekty
 

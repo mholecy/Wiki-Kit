@@ -31,7 +31,7 @@ tools/wiki/wiki check
 | `SCHEMA.md` | pravidlá spoločné pre všetky projekty; v projekte je ako `wiki/SCHEMA.md` |
 | `tool/` | nástroj `wiki` (Python 3.9+, bez inštalácie, PyYAML pribalený vo `vendor/`) |
 | `template/` | kostra projektu: `CLAUDE.md`, `wiki/wiki.yaml`, prázdne registre, vzory stránok |
-| `skills/` | skilly pre Claude Code (`wiki-ingest`, `wiki-check`, `wiki-audit`, `wiki-agenda`, `wiki-init`); v projekte sú v `.claude/skills/` |
+| `skills/` | skilly pre Claude Code (`wiki-ingest`, `wiki-check`, `wiki-audit`, `wiki-agenda`, `wiki-init`, `wiki-intake`); v projekte sú v `.claude/skills/` |
 | `decisions/` | rozhodnutia o wiki systéme |
 
 ## Nový projekt
@@ -90,7 +90,7 @@ Príkazy sa spúšťajú z koreňa projektu: `tools/wiki/wiki <príkaz>`. Odinak
 | `hooks` | znova nasadí hooky wiki (`commit-msg`, `pre-commit`); projekt musí byť koreň vlastného git repozitára; lokálne upravený hook odloží ako `<hook>.orig`; `--force` prepíše aj cudzie, s rovnakou zálohou |
 | `init <cesta>` | založí projekt (pozri *Nový projekt*); `--name`, `--repo`, `--email`, `--kit`, `--no-commit`, `--adopt` |
 | `version` | verzia nástroja |
-| `upgrade` | prenesie do projektu novú verziu nástroja, `SCHEMA.md`, vzory stránok a skilly; po skopírovaní nástroja dokončí zvyšok už nová verzia; skill, ktorý sa líšil od kitu, prepíše a pôvodný súbor odloží vedľa ako `SKILL.md.orig`, upravený hook wiki ako `<hook>.orig`; cez odkaz (symlink) mimo projektu nezapisuje; `--kit <cesta>` vezme verziu z iného kitu a zapíše ho ako `kit:` do `wiki/wiki.yaml`; nižšiu verziu nástroja odmietne (kód 1), kým nedostane `--allow-downgrade` |
+| `upgrade` | prenesie do projektu novú verziu nástroja, `SCHEMA.md`, vzory stránok a skilly; po skopírovaní nástroja dokončí zvyšok už nová verzia; skill, ktorý sa líšil od kitu, prepíše a každý odlišný súbor odloží vedľa ako `<súbor>.orig`, upravený hook wiki ako `<hook>.orig`; cez odkaz (symlink) mimo projektu nezapisuje; `--kit <cesta>` vezme verziu z iného kitu a zapíše ho ako `kit:` do `wiki/wiki.yaml`; nižšiu verziu nástroja odmietne (kód 1), kým nedostane `--allow-downgrade` |
 
 ### Viac repozitárov a originály mimo `raw/`
 Tri kľúče vo `wiki/wiki.yaml`, `repos` a `raw_dirs` sú nepovinné:
@@ -127,6 +127,14 @@ Odmietnutie nižšej verzie robí nástroj projektu, preto platí až od nástro
 Upgrade z 0.1.6 na 0.1.7 prenesie aj nové skilly `wiki-agenda` a `wiki-init` a kľúč `org:` do `wiki/wiki.yaml` nepridáva; projekt bez neho je projekt bez org vrstvy.
 
 `wiki check` upozorní (`skills`, nie chyba), keď skill z kitu v `.claude/skills/` chýba alebo sa od kitu líši. Kto skilly v projekte nechce, nastaví vo `wiki/wiki.yaml` `skills: false`; `upgrade` ich potom neprenesie a `check` mlčí.
+
+## Verzia 0.1.14
+Nový skill na príjem projektu alebo prototypu. Po upgrade spusti `build` a `check`; stráž v klonoch sa nemení, `guard-repo --install` netreba. Registre, stránky ani `wiki/wiki.yaml` meniť netreba.
+- **Skill `wiki-intake`** prejde podklady, zistí, čo už wiki vie, a pripraví do `outbox/` návrhy správ s otázkami pre zákazníka, Legal a IT. Nič neodosiela.
+- **`kontrola_dat.py` v tom istom skille** hľadá v podkladoch stopy reálnych údajov a tajomstiev skôr, než ich agent otvorí: e-maily, telefóny, IBAN, rodné čísla, mená, tabuľky a záznamy o ľuďoch, kľúče a heslá. Vypíše cesty, druhy a počty nálezov, nikdy hodnoty. Kód 0 je bez nálezu, 1 podozrenie, 2 zlé použitie alebo sa nedalo prezrieť nič, 3 slabý nález alebo neprezretá časť. Do Office, ZIP a zakódovaných blokov nazrie, do PDF, obrázkov a histórie gitu nie. Mená v súvislom texte, údaje firiem, adresy ani dátumy narodenia nespozná; čo nevidí, vypíše. Vypisuje aj názvy súborov, a v tých meno byť môže. V návrhoch správ spoľahlivo nájde kontakty a tajomstvá, jedno či dve mená nie.
+- **Bez nálezu nie je potvrdenie.** Agent podklady neotvorí, kým vlastník alebo zákazník výslovne nepotvrdí, že údaje sú vymyslené. Potvrdenie sa zapíše s odtlačkom, ktorý skript vypíše; iný obsah treba potvrdiť znova. Čo robiť pri podozrení, hovorí `podozrenie.md`.
+- **Zoznamy otázok sú všeobecné.** Koho sa vo firme pýtať, kadiaľ a čo tam platí navyše, patrí do `policies/` org vrstvy; skill ich číta a majú prednosť.
+- **`wiki-init`** na konci odkazuje na nový skill. `upgrade` preto odloží jeho doterajší súbor ako `SKILL.md.orig`; ak si ho neupravoval, zálohu zmaž.
 
 ## Verzia 0.1.13
 Kód vo viacerých repozitároch a originály zdrojov mimo `raw/`. Po upgrade spusti `build` a `check`; stráž v klonoch sa nemení, `guard-repo --install` netreba. Projekt, ktorý nové kľúče nepoužije, nemusí robiť nič.

@@ -129,6 +129,16 @@ class SkillsTest(Base):
         self.assertEqual(code, 0, out)
         self.assertFalse(os.path.exists(self.path(".claude/skills/wiki-check/SKILL.md.orig")))
 
+    def test_compiled_python_in_kit_is_not_installed(self):
+        kit = os.path.join(self.tmp, "kit")
+        shutil.copytree(KIT, kit, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        for name in (os.path.join("__pycache__", "kontrola_dat.cpython-312.pyc"), "kontrola_dat.pyc"):
+            write(os.path.join(kit, "skills", "wiki-intake", name), "x")
+        code, out = self.wiki("upgrade", "--kit", kit)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("kontrola_dat.pyc", os.listdir(self.path(".claude/skills/wiki-intake")))
+        self.assertNotIn("__pycache__", os.listdir(self.path(".claude/skills/wiki-intake")))
+
     def new_kit(self):
         kit = os.path.join(self.tmp, "kit")
         shutil.copytree(KIT, kit, ignore=shutil.ignore_patterns(".git", "__pycache__"))
@@ -229,7 +239,7 @@ class SkillsTest(Base):
         res = sh([sys.executable, self.path("tools/wiki/wiki"), "check"], self.root)
         self.assertEqual(res.returncode, 0, res.stdout)
         self.assertIn("pozor [skills]", res.stdout)
-        self.assertIn("chýba wiki-agenda, wiki-audit, wiki-check, wiki-ingest, wiki-init", res.stdout)
+        self.assertIn("chýba wiki-agenda, wiki-audit, wiki-check, wiki-ingest, wiki-init, wiki-intake", res.stdout)
         res = sh([sys.executable, self.path("tools/wiki/wiki"), "upgrade"], self.root)
         self.assertEqual(res.returncode, 0, res.stdout)
         res = sh([sys.executable, self.path("tools/wiki/wiki"), "check"], self.root)

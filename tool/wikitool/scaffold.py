@@ -157,13 +157,13 @@ def skill_names(kit):
 
 
 def skill_files(kit):
-    """[(meno skillu, súbor v kite, cesta od `skills/`)] bez skrytých súborov a záloh `.orig`."""
+    """[(meno skillu, súbor v kite, cesta od `skills/`)] bez skrytých súborov, záloh `.orig` a `__pycache__`."""
     src = os.path.join(kit, "skills")
     out = []
     for name in skill_names(kit):
         for folder, dirs, files in os.walk(os.path.join(src, name)):
-            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-            for file_name in sorted(f for f in files if not f.startswith(".") and not _BACKUP.search(f)):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
+            for file_name in sorted(f for f in files if not f.startswith(".") and not f.endswith(".pyc") and not _BACKUP.search(f)):
                 path = os.path.join(folder, file_name)
                 out.append((name, path, os.path.relpath(path, src)))
     return out

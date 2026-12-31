@@ -19,6 +19,7 @@ Pravidlá sú v `SCHEMA.md` kitu, príkazy v `README.md` kitu. `<kit>` je prieč
 1. `<kit>/tool/wiki init <cesta> --name "<názov>" [--repo <priečinok repa>] [--email <autor commitov>]`.
 2. Doplň `CLAUDE.md` (popis, dôvernosť), brány a domény vo `wiki/wiki.yaml`, ľudí do `wiki/records/people.yaml`.
 3. `wiki build`, `wiki check`, commit.
+4. Prvé otázky, úlohy a správy zákazníkovi pripraví skill `wiki-intake`.
 
 ## Org vrstva
 Vlastník s viacerými projektmi: `<kit>/tool/wiki init-org <cesta> [--email <autor>]` raz; v každom projekte `org: <cesta>` vo `wiki/wiki.yaml` a projekt do `org.yaml`. Spoločných ľudí a systémy prenes do `records/` org vrstvy ručne; nástroj ich nepresúva.

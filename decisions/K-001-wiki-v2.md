@@ -118,6 +118,18 @@ Audit pred zverejnením kitu (testy, koncept, chyby a výkon, pripravenosť repa
 - **Bez nových závislostí.** PyYAML ostáva pribalený (`tool/vendor`), Python 3.9 ostáva minimum; CI beží na Linuxe a macOS s 3.9 a 3.12.
 - **Testy** sú rozdelené podľa oblastí so spoločným `support.py`; staršie kity (0.1.5–0.1.7) sú fixtures namiesto `git archive`, takže testy nezávisia od histórie repa. Kontraktové testy overujú, že dokumentované príkazy, prepínače a kódy nálezov existujú.
 
+## Verzia 0.1.14
+Pri nových projektoch sa tie isté otázky pre zákazníka, Legal a IT skladali zakaždým odznova a podklady mohli obsahovať reálne údaje. Pribudol skill `wiki-intake`. Rozhodnutia:
+- **Kontrola dát beží pred otvorením súboru.** Keď agent súbor prečíta, údaje už sú v jeho kontexte. Preto je to skript (`kontrola_dat.py`), nie pokyn „pozri sa, či tam nie sú mená“.
+- **Skript vypisuje len druhy a počty,** nikdy hodnoty ani ich časť, lebo jeho výpis číta agent. Podozrivý súbor posúdi vlastník podľa `podozrenie.md`.
+- **E-maily, telefóny a kódovanie číta `sensitive.py`,** ten istý modul ako `check`. Vlastné výrazy skriptu boli horšie: zamieňali `chart.js@4.4.0` za e-mail a na dlhom texte bez medzier sa zasekli. Tajomstvá, mená, tabuľky a záznamy ostávajú v skille: `check` ich nehľadá a v commite by brzdili.
+- **Bez nálezu nie je „vymyslené“.** Mená v súvislom texte sa spoľahlivo spoznať nedajú, preto podklady otvára až výslovné potvrdenie človeka, nie výsledok skriptu. Potvrdenie platí pre odtlačok obsahu, inak by sa vzťahovalo aj na neskôr vymenený súbor.
+- **Štyri kódy, nie dva.** Súbor, ktorý sa prezrel len sčasti (obrázok v tabuľke, poškodený archív, preskočený priečinok), nesmie vyzerať ako čistý ani ako podozrivý; má kód 3. Pád skriptu je kód 2, nie 1.
+- **Vzor vo formulári je „over“, nie podozrenie** (`name@company.com`, `+421 900 000 000`, `demo1234`). Podozrenie smie zrušiť len vlastník; keby ho vyvolal každý prihlasovací formulár, začal by ho odklikávať.
+- **Zoznamy a postup pri podozrení sú vo vedľajších súboroch skillu** (`zakaznik.md`, `interne.md`, `prototyp.md`, `podozrenie.md`): `SKILL.md` má limit 450 slov a súbor sa číta, až keď ho postup potrebuje.
+- **Všeobecné je v kite, firemné v org vrstve** (`policies/`). Kit je spoločný pre všetkých; mená, adresáti a cesty jednej firmy do neho nepatria. Pri rozpore má prednosť org vrstva.
+- **Schéma registrov sa nemení.** Otázky, úlohy a brány na príjem projektu stačia; stav príjmu by bol druhá kópia toho istého.
+
 ## Verzia 0.1.13
 Projekt mal sledovaný kód aj priamo v repe wiki a originály zdrojov v `docs/`, kde majú ostať. Rozhodnutia:
 - **`repos` je zoznam v konfigurácii**, nie voľná cesta v hlavičke témy: preklep v `code.repo` sa ohlási, aj keď klon na stroji nie je. `repo` ostáva predvolené, takže doterajšie hlavičky aj výstup `drift` platia bez zmeny.

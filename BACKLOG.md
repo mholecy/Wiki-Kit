@@ -11,7 +11,7 @@ Nič.
 | Kandidát | Prečo nie | Čo by to zmenilo |
 |---|---|---|
 | Modul „zdravie registra“ | `Register` už stav dáva; príkazy naň reagujú zámerne rôzne, spoločný výsledok by vrátil všetky polia späť. Zdieľa sa len `require_buildable` a `lost_archives` | piaty príkaz, ktorý potrebuje všetky stavy (`wiki doctor`, výstup JSON), alebo ďalšia chyba tohto druhu |
-| Modul „sken citlivých údajov“ | hľadanie, povolené hodnoty aj maskovanie sú už raz, v `Checker.sensitive_text`; projekt, index a org vrstva sa líšia pravidlami | štvrtý zdroj (`outbox/`, správy commitov) alebo druhý volajúci `phones` a `emails` |
+| Modul „sken citlivých údajov“ | hľadanie, povolené hodnoty aj maskovanie sú už raz, v `Checker.sensitive_text`; projekt, index a org vrstva sa líšia pravidlami | štvrtý zdroj (`outbox/`, správy commitov) alebo druhý volajúci `phones` a `emails`. Ten pribudol v 0.1.14 (`kontrola_dat.py` v skille `wiki-intake`); verdikt ostáva: skill nemá povolené hodnoty ani maskovanie, vypisuje len počty, takže spoločné je len samotné hľadanie a to v `sensitive.py` už je. Zmenil by to tretí volajúci |
 | Jeden plán prenosu súborov kitu | `init`, `--adopt`, `upgrade` a skilly majú pre ten istý stav súboru rôzne pravidlá; plán by mal asi päť prepínačov | `--dry-run`, štvrtý režim, alebo zjednotenie pravidiel |
 | Modul „ľudia“ | `match_people` a `similar` sú už spoločné, `find` hľadá zámerne širšie; bol by to len presun | tretí príkaz, ktorý potrebuje zhodu, nejednoznačnosť aj návrhy |
 | Štruktúrované chyby registra | každá chyba blokuje prepis, druh chyby nik nepotrebuje; ohrozilo by kľúče v baseline | chyba, ktorá prepis neblokuje, alebo výstup JSON |

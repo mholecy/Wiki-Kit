@@ -149,7 +149,7 @@ BARE_FLAG = re.compile("`(--" + NAME + ")")
 
 
 def documents():
-    skills = sorted(os.path.relpath(p, KIT) for p in glob.glob(os.path.join(KIT, "skills", "*", "SKILL.md")))
+    skills = sorted(os.path.relpath(p, KIT) for p in glob.glob(os.path.join(KIT, "skills", "*", "*.md")))
     return ["SCHEMA.md", "README.md", "CONTRIBUTING.md", os.path.join("template", "CLAUDE.md")] + skills
 
 
@@ -386,8 +386,14 @@ class Docs0110Test(unittest.TestCase):
         return text.split("## Verzia %s\n" % version)[1].split("\n## ")[0]
 
     def test_version_and_sections(self):
-        self.assertEqual(read(os.path.join(TOOL, "VERSION")).strip(), "0.1.13")
-        self.assertIn("(kit 0.1.13)", read(os.path.join(KIT, "SCHEMA.md")).split("\n")[0])
+        self.assertEqual(read(os.path.join(TOOL, "VERSION")).strip(), "0.1.14")
+        self.assertIn("(kit 0.1.14)", read(os.path.join(KIT, "SCHEMA.md")).split("\n")[0])
+        for rel in self.DOCS:
+            section = self.section(rel, "0.1.14")
+            for needle in ("`wiki-intake`", "`kontrola_dat.py`", "`policies/`", "druhy a počty"):
+                self.assertIn(needle, section, (rel, needle))
+        for needle in ("`build`", "`check`", "guard-repo --install"):
+            self.assertIn(needle, self.section("README.md", "0.1.14"), needle)
         for rel in self.DOCS:
             section = self.section(rel, "0.1.13")
             for needle in ("`repos`", "`raw_dirs`", "`raw-dirs`", "immutable", "must_contain"):
